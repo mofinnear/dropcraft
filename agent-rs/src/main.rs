@@ -1,4 +1,7 @@
 mod auth;
+mod autostart;
+mod clash_fix;
+mod mcp;
 mod messages;
 mod sandbox;
 mod webdav;
@@ -78,6 +81,26 @@ struct Args {
     /// Only open the existing DropCraft Web UI in default browser and exit
     #[arg(long, default_value_t = false, conflicts_with = "no_open")]
     open_only: bool,
+
+    /// Run zero-dependency stdio JSON-RPC 2.0 MCP Server for AI Agents
+    #[arg(long, default_value_t = false)]
+    mcp: bool,
+
+    /// Register unattended autostart (Windows schtasks / macOS LaunchAgent / Linux systemd) and exit
+    #[arg(long, default_value_t = false, conflicts_with = "uninstall_autostart")]
+    install_autostart: bool,
+
+    /// Uninstall unattended autostart configuration and exit
+    #[arg(long, default_value_t = false)]
+    uninstall_autostart: bool,
+
+    /// Auto-configure Clash Verge Rev direct bypass rules (Merge.yaml) and exit
+    #[arg(long, default_value_t = false)]
+    fix_clash: bool,
+
+    /// Preview --install-autostart / --uninstall-autostart / --fix-clash changes without writing files
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,7 +277,7 @@ pub fn classify_interfaces(entries: &[(String, Ipv4Addr)]) -> DetectedAddresses 
     }
 }
 
-fn detect_addresses() -> DetectedAddresses {
+pub(crate) fn detect_addresses() -> DetectedAddresses {
     let mut raw = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
@@ -332,7 +355,7 @@ fn open_in_browser(url: &str) -> bool {
     }
 }
 
-fn probe_existing_dropcraft(probe_ip: IpAddr, port: u16) -> Option<HealthResponse> {
+pub(crate) fn probe_existing_dropcraft(probe_ip: IpAddr, port: u16) -> Option<HealthResponse> {
     let addr = SocketAddr::new(probe_ip, port);
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
@@ -415,7 +438,7 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "DropCraft-Host".to_string())
 }
 
-fn default_share_dir() -> PathBuf {
+pub(crate) fn default_share_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         return PathBuf::from(home).join("DropCraftShare");
     }
@@ -982,6 +1005,61 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+
+    if args.mcp {
+        mcp::run_mcp_stdio();
+        return;
+    }
+
+    if args.install_autostart {
+        let share_dir = args.dir.unwrap_or_else(default_share_dir);
+        if !args.dry_run && !share_dir.exists() {
+            if let Err(e) = std::fs::create_dir_all(&share_dir) {
+                eprintln!("[DropCraft ERROR] 无法创建共享目录 {}: {e}", share_dir.display());
+                std::process::exit(1);
+            }
+        }
+        match autostart::install_autostart(&share_dir, args.port, args.pin.as_deref(), args.dry_run) {
+            Ok(res) => {
+                println!("[DropCraft Autostart] {}", res.message);
+                println!("[DropCraft Autostart] 目标: {}", res.target_path);
+                if cfg!(target_os = "macos") {
+                    println!("\n{}", res.system_daemon_hint);
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("[DropCraft Autostart ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.uninstall_autostart {
+        match autostart::uninstall_autostart(args.dry_run) {
+            Ok(res) => {
+                println!("[DropCraft Autostart] {}", res.message);
+                return;
+            }
+            Err(err) => {
+                eprintln!("[DropCraft Autostart ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.fix_clash {
+        match clash_fix::apply_clash_bypass(None, args.dry_run) {
+            Ok(res) => {
+                println!("[DropCraft ClashFix] {}", res.message);
+                return;
+            }
+            Err(err) => {
+                eprintln!("[DropCraft ClashFix ERROR] {err}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let bind_ip = match resolve_bind_ip(&args.bind, args.interface.as_deref()) {
         Ok(ip) => ip,

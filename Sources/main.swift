@@ -23,6 +23,7 @@ final class DropCraftStore: ObservableObject {
     @Published var tokenInput: String = ""
     @Published var savedTargets: [SavedMountTarget] = []
     @Published var statusToast: String? = nil
+    @Published var launchAtLoginEnabled: Bool = false
 
     let hostRunner = HostRunner()
     let mountManager = MountManager()
@@ -42,6 +43,7 @@ final class DropCraftStore: ObservableObject {
         self.hostPin = Self.generateRandomPin()
         loadSavedTargets()
         refreshNetwork()
+        refreshLaunchAtLoginStatus()
         mountManager.updateTrackedTargets(savedTargets)
         remoteClient.onShareInfoLoaded = { [weak self] targetId, info in
             self?.updateFriendlyTargetName(targetId: targetId, info: info)
@@ -145,6 +147,86 @@ final class DropCraftStore: ObservableObject {
             hostRunner.start(shareDir: shareDir, port: hostPort, pin: hostPin)
             toast("已开启文件夹共享")
         }
+    }
+
+    nonisolated static func launchAgentPlistURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("LaunchAgents", isDirectory: true)
+            .appendingPathComponent("io.github.mofinnear.dropcraft.plist")
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        launchAtLoginEnabled = FileManager.default.fileExists(atPath: Self.launchAgentPlistURL().path)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let plistURL = Self.launchAgentPlistURL()
+        let label = "io.github.mofinnear.dropcraft"
+        let uid = String(getuid())
+
+        if enabled {
+            let execPath = Bundle.main.executablePath ?? "/Applications/DropCraft.app/Contents/MacOS/DropCraft"
+            let escapedExec = execPath
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            let plist = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+              <key>Label</key>
+              <string>\(label)</string>
+              <key>ProgramArguments</key>
+              <array>
+                <string>\(escapedExec)</string>
+              </array>
+              <key>RunAtLoad</key>
+              <true/>
+              <key>KeepAlive</key>
+              <dict>
+                <key>Crashed</key>
+                <true/>
+              </dict>
+            </dict>
+            </plist>
+            """
+            do {
+                try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try plist.write(to: plistURL, atomically: true, encoding: .utf8)
+                Self.runLaunchctl(args: ["bootout", "gui/\(uid)", plistURL.path])
+                Self.runLaunchctl(args: ["bootstrap", "gui/\(uid)", plistURL.path])
+                launchAtLoginEnabled = true
+                toast("已开启开机自动启动")
+            } catch {
+                refreshLaunchAtLoginStatus()
+                toast("⚠️ 开启开机自启失败：\(error.localizedDescription)")
+            }
+        } else {
+            Self.runLaunchctl(args: ["bootout", "gui/\(uid)", plistURL.path])
+            if FileManager.default.fileExists(atPath: plistURL.path) {
+                do {
+                    try FileManager.default.removeItem(at: plistURL)
+                } catch {
+                    refreshLaunchAtLoginStatus()
+                    toast("⚠️ 关闭开机自启失败：\(error.localizedDescription)")
+                    return
+                }
+            }
+            launchAtLoginEnabled = false
+            toast("已关闭开机自动启动")
+        }
+    }
+
+    private static func runLaunchctl(args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
     }
 
     func copySmartToken() {
@@ -283,6 +365,7 @@ struct DropCraftRootView: View {
     @ObservedObject var remoteClient: RemoteWorkspaceClient
 
     @State private var showSettingsSheet: Bool = false
+    @State private var showHelpSheet: Bool = false
     @State private var showNewFolderSheet: Bool = false
     @State private var newFolderName: String = ""
     @State private var portInput: String = ""
@@ -336,6 +419,9 @@ struct DropCraftRootView: View {
         .frame(minWidth: 780, minHeight: 580)
         .sheet(isPresented: $showSettingsSheet) {
             settingsSheetView
+        }
+        .sheet(isPresented: $showHelpSheet) {
+            helpSheetView
         }
         .sheet(isPresented: $showNewFolderSheet) {
             VStack(spacing: 14) {
@@ -413,8 +499,23 @@ struct DropCraftRootView: View {
                 .clipShape(Capsule())
 
                 Button {
+                    showHelpSheet = true
+                } label: {
+                    Image(systemName: "questionmark")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.82))
+                        .frame(width: 28, height: 28)
+                        .background(bgElevated.opacity(0.85))
+                        .overlay(Circle().stroke(strokeInput, lineWidth: 1))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("常见问题")
+
+                Button {
                     portInput = String(store.hostPort)
                     store.refreshNetwork()
+                    store.refreshLaunchAtLoginStatus()
                     showSettingsSheet = true
                 } label: {
                     Image(systemName: "gearshape")
@@ -924,6 +1025,88 @@ struct DropCraftRootView: View {
 
     // MARK: Settings Sheet (⚙️ 设置)
 
+    // MARK: Help Sheet (?)
+    private var helpSheetView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "questionmark.circle.fill").foregroundColor(accent)
+                    Text("常见问题与小贴士")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                Spacer()
+                Button("知道了") { showHelpSheet = false }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(bgChrome)
+
+            Rectangle().fill(strokeSubtle).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    helpCard(
+                        icon: "lock.shield",
+                        title: "对方能看到我电脑里的其他文件吗？",
+                        body: "不能。DropCraft 严格锁定在你选定的这一个共享文件夹内，电脑里其他任何盘符或目录都完全不可见。"
+                    )
+                    helpCard(
+                        icon: "arrow.triangle.2.circlepath",
+                        title: "电脑休眠或切网后掉盘了怎么办？",
+                        body: "无需手动重连。DropCraft 采用防掉线连接并在后台自动保活，休眠唤醒或切网后会自动静默恢复，不再卡死访达。"
+                    )
+                    helpCard(
+                        icon: "wifi.exclamationmark",
+                        title: "连不上对方文件夹怎么办？",
+                        body: "请确认对方已点击「开启文件夹共享」，且双方在同一局域网或已登录 Tailscale。若开了梯子/代理，在代理软件放行局域网和 100.64.0.0/10 直连即可。"
+                    )
+                    helpCard(
+                        icon: "power",
+                        title: "人不在家，电脑重启后怎么自动恢复共享？",
+                        body: "点右上角「⚙️ 设置」打开「开机自动启动」，重启后自动在后台恢复共享文件夹。"
+                    )
+                }
+                .padding(20)
+            }
+        }
+        .frame(width: 480, height: 420)
+        .background(bgCanvas)
+        .preferredColorScheme(.dark)
+    }
+
+    private func helpCard(icon: String, title: String, body: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(accent)
+                .frame(width: 24, height: 24)
+                .background(accent.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                Text(body)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.68))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(bgChrome)
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(strokeSubtle, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     private var settingsSheetView: some View {
         VStack(spacing: 0) {
             HStack {
@@ -954,6 +1137,23 @@ struct DropCraftRootView: View {
                                 .foregroundColor(.white.opacity(0.9))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    // 常规设置
+                    darkCard {
+                        Toggle(isOn: Binding(
+                            get: { store.launchAtLoginEnabled },
+                            set: { store.setLaunchAtLogin($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("开机自动启动")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("登录 macOS 后自动在后台准备 DropCraft（LaunchAgents）")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.white.opacity(0.58))
+                            }
+                        }
+                        .toggleStyle(.switch)
                     }
 
                     // 高级网络与挂载
@@ -1185,8 +1385,10 @@ enum DropCraftEntry {
 
     static func runSelfTest() {
         // 0. Version & plain numeric port formatting
-        guard DROPCRAFT_VERSION == "1.1.0", String(DROPCRAFT_DEFAULT_PORT) == "17910" else {
-            fputs("FAIL: version or port formatting mismatch\n", stderr)
+        guard DROPCRAFT_VERSION == "1.1.1",
+              String(DROPCRAFT_DEFAULT_PORT) == "17910",
+              DropCraftStore.launchAgentPlistURL().lastPathComponent == "io.github.mofinnear.dropcraft.plist" else {
+            fputs("FAIL: version, port, or launchAgent plist path mismatch\n", stderr)
             exit(1)
         }
 
