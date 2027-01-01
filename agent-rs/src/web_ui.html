@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>DropCraft — 单目录共享盘 &amp; 即时消息工作台</title>
+<title>DropCraft — 共享文件夹与实时留言板</title>
 <style>
   :root {
     --bg: #0e1014;
@@ -13,12 +13,10 @@
     --border: rgba(255,255,255,0.09);
     --border-strong: rgba(255,255,255,0.16);
     --accent: #22c7d8;
-    --accent-dim: rgba(34,199,216,0.15);
     --text: #f3f5f8;
     --muted: rgba(255,255,255,0.58);
     --danger: #ff6b6b;
     --ok: #3cd070;
-    --warn: #f5b942;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -26,7 +24,7 @@
     background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
   }
-  button, input, select, textarea { font-family: inherit; }
+  button, input, textarea { font-family: inherit; }
 
   /* Login Overlay */
   #authOverlay {
@@ -35,11 +33,11 @@
     background: radial-gradient(circle at 50% 25%, rgba(34,199,216,0.14), transparent 55%), var(--bg);
   }
   .authCard {
-    width: 420px; max-width: 95vw; background: var(--chrome);
+    width: 400px; max-width: 95vw; background: var(--chrome);
     border: 1px solid var(--border-strong); border-radius: 18px; padding: 26px;
     box-shadow: 0 26px 70px rgba(0,0,0,0.6);
   }
-  .brand { display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 700; }
+  .brand { display: flex; align-items: center; gap: 9px; font-size: 16px; font-weight: 700; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
   .verBadge { font-size: 11px; color: var(--muted); font-weight: 500; }
 
@@ -51,15 +49,6 @@
     height: 52px; flex-shrink: 0; background: var(--chrome); border-bottom: 1px solid var(--border);
     padding: 0 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   }
-  .segBar {
-    display: inline-flex; gap: 4px; padding: 3px; border-radius: 10px;
-    background: var(--input); border: 1px solid var(--border);
-  }
-  .segBtn {
-    border: none; background: transparent; color: var(--muted);
-    padding: 6px 14px; border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer;
-  }
-  .segBtn.active { background: var(--accent); color: #061418; }
   .pill {
     display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
     background: var(--elevated); border: 1px solid var(--border); font-size: 11.5px; color: var(--muted);
@@ -73,6 +62,7 @@
   }
   .workbenchGrid {
     display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; height: 100%;
+    max-width: 1320px; margin: 0 auto;
   }
   @media (max-width: 900px) {
     .workbenchGrid { grid-template-columns: 1fr; grid-template-rows: 1.2fr 1fr; }
@@ -85,7 +75,7 @@
     padding: 11px 14px; border-bottom: 1px solid var(--border); background: rgba(255,255,255,0.02);
     display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   }
-  .panelTitle { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .panelTitle { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
   .panelBody { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 14px; }
 
   /* Buttons & Inputs */
@@ -100,7 +90,7 @@
   .btn.primary:hover { opacity: 0.92; background: var(--accent); }
   .btn.danger { color: var(--danger); }
   .btn.sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
-  input, textarea, select {
+  input, textarea {
     width: 100%; background: var(--input); color: var(--text);
     border: 1px solid var(--border-strong); border-radius: 9px; padding: 8px 10px;
     font-size: 13px; outline: none;
@@ -173,16 +163,18 @@
     display: flex; flex-direction: column; gap: 8px;
   }
 
-  /* Connect & Mount View */
-  #connectView { display: none; height: 100%; overflow-y: auto; }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; max-width: 1060px; margin: 0 auto; }
-  @media (max-width: 780px) { .grid2 { grid-template-columns: 1fr; } }
-  .card {
-    background: var(--chrome); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+  /* Modals & Guide */
+  .modalBackdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.72); display: none;
+    align-items: center; justify-content: center; padding: 20px; z-index: 70;
+  }
+  .modalBox {
+    width: 720px; max-width: 96vw; max-height: 88vh; background: var(--chrome);
+    border: 1px solid var(--border-strong); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden;
   }
   .pinDisplay {
-    font-size: 32px; font-weight: 800; letter-spacing: 5px; color: var(--accent);
-    font-family: ui-monospace, Menlo, Consolas, monospace; margin: 4px 0 10px;
+    font-size: 30px; font-weight: 800; letter-spacing: 5px; color: var(--accent);
+    font-family: ui-monospace, Menlo, Consolas, monospace; margin: 4px 0 8px;
   }
   .epItem {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -196,15 +188,10 @@
     padding: 10px; font-size: 11.5px; font-family: ui-monospace, Menlo, Consolas, monospace;
     overflow-x: auto; margin: 6px 0; color: #dbe7f3; white-space: pre-wrap; word-break: break-all;
   }
-
-  /* Modal & Toast */
-  #previewModal {
-    position: fixed; inset: 0; background: rgba(0,0,0,0.72); display: none;
-    align-items: center; justify-content: center; padding: 24px; z-index: 70;
-  }
-  .modalBox {
-    width: 760px; max-width: 96vw; max-height: 88vh; background: var(--chrome);
-    border: 1px solid var(--border-strong); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden;
+  .safeBanner {
+    padding: 9px 12px; border-radius: 9px; margin-bottom: 12px;
+    background: rgba(34,199,216,0.08); border: 1px solid rgba(34,199,216,0.25);
+    font-size: 12px; color: var(--text);
   }
   #toast {
     position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
@@ -220,16 +207,16 @@
     <div class="brand" style="margin-bottom:8px;">
       <span class="dot"></span>
       <span>DropCraft</span>
-      <span class="verBadge" id="authVer">v1.0.0</span>
+      <span class="verBadge" id="authVer">v1.1.0</span>
     </div>
-    <div style="font-size:12.5px;color:var(--muted);line-height:1.5;margin-bottom:16px;">
-      单目录隔离共享盘 &amp; 实时留言板。请输入主机显示的 6 位访问码或口令解锁。
+    <div style="font-size:12.5px;color:var(--muted);line-height:1.55;margin-bottom:16px;">
+      请输入对方电脑显示的 6 位访问码，即可打开共享文件夹与实时留言板。
     </div>
     <div style="margin-bottom:12px;">
-      <label style="display:block;font-size:11.5px;color:var(--muted);margin-bottom:5px;">访问码 (PIN / Token)</label>
+      <label style="display:block;font-size:11.5px;color:var(--muted);margin-bottom:5px;">6 位访问码</label>
       <input id="pinInput" type="password" placeholder="输入 6 位访问码" autocomplete="off" />
     </div>
-    <button id="btnUnlock" class="btn primary" style="width:100%;padding:10px;">解锁共享工作台</button>
+    <button id="btnUnlock" class="btn primary" style="width:100%;padding:10px;">打开共享文件夹</button>
     <div id="authErr" style="color:var(--danger);font-size:12px;margin-top:10px;min-height:16px;"></div>
     <div id="altRouteHint" style="display:none;margin-top:10px;font-size:11.5px;color:var(--muted);"></div>
   </div>
@@ -237,22 +224,19 @@
 
 <div id="appShell">
   <div class="topBar">
-    <div style="display:flex;align-items:center;gap:12px;">
-      <div class="brand"><span class="dot"></span><span>DropCraft</span><span class="verBadge" id="topVer">v1.0.0</span></div>
-      <span class="pill" id="shareLabelPill">共享目录加载中…</span>
-    </div>
-    <div class="segBar">
-      <button class="segBtn active" data-tab="workbench">文件与消息工作台</button>
-      <button class="segBtn" data-tab="connect">口令与 WebDAV 挂载</button>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <div class="brand"><span class="dot"></span><span>DropCraft</span><span class="verBadge" id="topVer">v1.1.0</span></div>
+      <span class="pill" id="shareLabelPill">共享文件夹加载中…</span>
     </div>
     <div style="display:flex;align-items:center;gap:8px;">
-      <span class="pill"><span class="statusDot" id="wsDot"></span><span id="wsLabel">实时同步连接中</span></span>
+      <span class="pill"><span class="statusDot" id="wsDot"></span><span id="wsLabel">连接中</span></span>
+      <button class="btn sm" id="btnOpenGuide">更多 / 挂载指南</button>
     </div>
   </div>
 
   <div class="mainArea">
     <div id="workbenchView" class="workbenchGrid">
-      <!-- Left: File Browser -->
+      <!-- Left: Shared Folder Files -->
       <div class="panel">
         <div class="panelHead">
           <div class="breadcrumbs" id="breadcrumbs"></div>
@@ -266,8 +250,8 @@
         <div class="panelBody">
           <div id="dropZone" class="dropZone">
             <div style="font-size:12.5px;">
-              <strong>拖拽文件到此处上传</strong>
-              <span style="color:var(--muted);"> · 流式直写磁盘，大文件不占内存，支持多文件批量上传</span>
+              <strong>拖拽文件到这里即可上传</strong>
+              <span style="color:var(--muted);"> · 支持多文件与大文件稳定传输</span>
             </div>
             <button class="btn sm" id="btnDropPick">选择文件</button>
           </div>
@@ -285,7 +269,7 @@
       <!-- Right: Realtime Message / Code Board -->
       <div class="panel">
         <div class="panelHead">
-          <div class="panelTitle"><span>💬 实时消息 &amp; 代码剪贴板</span></div>
+          <div class="panelTitle"><span>💬 实时留言板</span></div>
           <button class="btn sm danger" id="btnClearMsgs">清空</button>
         </div>
         <div class="panelBody" id="msgScroll">
@@ -293,56 +277,14 @@
         </div>
         <div class="msgComposer">
           <div style="display:flex;gap:6px;align-items:center;">
-            <input id="senderInput" placeholder="设备名 (如 Mac / Win)" style="width:150px;padding:5px 8px;font-size:12px;" />
+            <input id="senderInput" placeholder="我的设备名 (如 Mac / Win)" style="width:160px;padding:5px 8px;font-size:12px;" />
             <button id="btnToggleCode" class="btn sm" data-code="0">代码格式: 关</button>
             <span style="flex:1"></span>
             <span style="font-size:11px;color:var(--muted);">⌘/Ctrl + Enter 发送</span>
           </div>
           <div style="display:flex;gap:8px;align-items:flex-end;">
-            <textarea id="msgInput" rows="2" placeholder="输入文字、链接或代码片段，多端实时同步…" style="resize:vertical;min-height:46px;"></textarea>
+            <textarea id="msgInput" rows="2" placeholder="发文字、链接或代码片段…" style="resize:vertical;min-height:46px;"></textarea>
             <button id="btnSendMsg" class="btn primary" style="height:46px;padding:0 16px;">发送</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Second Tab: One-Click Connect & WebDAV Mount -->
-    <div id="connectView">
-      <div class="grid2">
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <strong style="font-size:13.5px;">🔑 一键连接口令与访问码</strong>
-            <button id="btnRefreshPin" class="btn sm" style="display:none;">刷新 PIN</button>
-          </div>
-          <div class="pinDisplay" id="connPin">------</div>
-          <div id="connNote" style="font-size:12px;color:var(--muted);margin-bottom:10px;"></div>
-          <div class="epItem">
-            <div style="min-width:0;">
-              <div class="epLabel">一键连接口令（含主备路由自动选路）</div>
-              <div class="epVal" id="oneClickToken">--</div>
-            </div>
-            <button class="btn sm primary" data-copy="oneClickToken">复制口令</button>
-          </div>
-          <div class="epItem">
-            <div style="min-width:0;">
-              <div class="epLabel">WebDAV 一键挂载地址（无状态 HTTP，休眠不断）</div>
-              <div class="epVal" id="webdavToken">--</div>
-            </div>
-            <button class="btn sm" data-copy="webdavToken">复制地址</button>
-          </div>
-          <div id="endpointList"></div>
-        </div>
-
-        <div class="card">
-          <strong style="font-size:13.5px;display:block;margin-bottom:10px;">💽 三端挂载与代理直连指南</strong>
-          <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">macOS（推荐用 DropCraft.app 一键挂载保活，或 Finder ⌘K）：</div>
-          <pre class="snippet" id="macMountCmd">--</pre>
-          <div style="font-size:12px;color:var(--muted);margin:10px 0 4px;">Windows（资源管理器映射网络驱动器 / 命令行）：</div>
-          <pre class="snippet" id="winMountCmd">--</pre>
-          <div style="font-size:12px;color:var(--muted);margin:10px 0 4px;">Ubuntu / Linux（文件管理器连接服务器或 davfs2）：</div>
-          <pre class="snippet" id="linuxMountCmd">--</pre>
-          <div id="tunWarnBox" style="display:none;margin-top:10px;padding:9px 11px;border-radius:9px;background:rgba(245,185,66,0.12);border:1px solid rgba(245,185,66,0.35);font-size:11.5px;color:#ffd984;">
-            检测到虚拟 TUN 网卡（如 Clash / Mihomo），建议将内网与 Tailscale 网段加入 DIRECT 规则避免流量绕远。
           </div>
         </div>
       </div>
@@ -350,7 +292,57 @@
   </div>
 </div>
 
-<div id="previewModal">
+<!-- More / Mount Guide Modal -->
+<div id="guideModal" class="modalBackdrop">
+  <div class="modalBox">
+    <div class="panelHead">
+      <strong style="font-size:13.5px;">更多 / 挂载指南</strong>
+      <button id="btnCloseGuide" class="btn sm">关闭</button>
+    </div>
+    <div style="padding:16px;overflow-y:auto;flex:1;">
+      <div class="safeBanner" id="connNote">
+        仅开放选定的单个文件夹，电脑其他位置完全不可见。
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <span style="font-size:12px;color:var(--muted);">当前 6 位访问码</span>
+        <button id="btnRefreshPin" class="btn sm" style="display:none;">更换访问码</button>
+      </div>
+      <div class="pinDisplay" id="connPin">------</div>
+
+      <div class="epItem">
+        <div style="min-width:0;">
+          <div class="epLabel">一键连接口令（发给对方粘贴打开）</div>
+          <div class="epVal" id="oneClickToken">--</div>
+        </div>
+        <button class="btn sm primary" data-copy="oneClickToken">复制口令</button>
+      </div>
+
+      <div class="epItem">
+        <div style="min-width:0;">
+          <div class="epLabel">WebDAV 挂载地址（用于在访达 / 资源管理器中挂载为磁盘）</div>
+          <div class="epVal" id="webdavToken">--</div>
+        </div>
+        <button class="btn sm" data-copy="webdavToken">复制地址</button>
+      </div>
+
+      <div id="endpointList"></div>
+
+      <div style="margin-top:12px;font-size:12px;color:var(--muted);margin-bottom:4px;">macOS（访达 ⌘K 连接服务器）：</div>
+      <pre class="snippet" id="macMountCmd">--</pre>
+      <div style="margin-top:10px;font-size:12px;color:var(--muted);margin-bottom:4px;">Windows（资源管理器映射网络驱动器）：</div>
+      <pre class="snippet" id="winMountCmd">--</pre>
+      <div style="margin-top:10px;font-size:12px;color:var(--muted);margin-bottom:4px;">Linux（文件管理器连接服务器）：</div>
+      <pre class="snippet" id="linuxMountCmd">--</pre>
+
+      <div id="tunWarnBox" style="display:none;margin-top:10px;padding:9px 11px;border-radius:9px;background:rgba(245,185,66,0.12);border:1px solid rgba(245,185,66,0.35);font-size:11.5px;color:#ffd984;">
+        检测到本机开启了代理软件虚拟网卡，建议将局域网与异地组网网段设为直连以获得最快传输速度。
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="previewModal" class="modalBackdrop">
   <div class="modalBox">
     <div class="panelHead">
       <strong id="previewTitle" style="font-size:13px;">预览</strong>
@@ -417,7 +409,7 @@
     const res = await fetch(url, opts);
     if (res.status === 401 || res.status === 429) {
       const msg = await res.text();
-      showAuthScreen(msg || '需要验证访问码');
+      showAuthScreen(msg || '请输入访问码');
       throw new Error(msg || 'Unauthorized');
     }
     return res;
@@ -433,7 +425,7 @@
   async function unlockWithPin(pin) {
     const clean = (pin || '').trim();
     if (!clean) {
-      $('authErr').textContent = '请输入访问码';
+      $('authErr').textContent = '请输入 6 位访问码';
       return false;
     }
     const res = await fetch('/api/auth', {
@@ -471,7 +463,6 @@
       if (ok) return;
     }
 
-    // Try local loopback auto-info (only works on 127.0.0.1 / ::1)
     try {
       const r = await fetch('/api/local-info');
       if (r.ok) {
@@ -509,15 +500,15 @@
     if (!info) return;
     $('topVer').textContent = 'v' + info.version;
     $('authVer').textContent = 'v' + info.version;
-    $('shareLabelPill').textContent = `📁 ${info.hostName} · ${info.shareName}`;
+    $('shareLabelPill').textContent = `📁 ${info.shareName} · ${info.hostName}`;
     $('connPin').textContent = info.pin || activePin || '------';
-    $('connNote').textContent = `当前仅开放共享目录：${info.sharePathHint || info.shareName}（已开启严格单目录沙盒隔离）`;
+    $('connNote').textContent = `仅开放选定的单个文件夹（${info.shareName}），电脑其他位置完全不可见。`;
     $('oneClickToken').textContent = info.oneClickUrl || location.href;
     $('webdavToken').textContent = info.webdavUrl || `${location.protocol}//dropcraft:${activePin}@${location.host}/dav/`;
 
     const davClean = info.webdavUrlNoCreds || `${location.protocol}//${location.host}/dav/`;
     const pinVal = info.pin || activePin || '<PIN>';
-    $('macMountCmd').textContent = `Finder ⌘K 地址: ${davClean}\n或终端: mount_webdav -S "${info.webdavUrl || davClean}" ~/DropCraftMounts/Share`;
+    $('macMountCmd').textContent = `访达 ⌘K 地址: ${davClean}\n用户名: dropcraft  密码: ${pinVal}`;
     $('winMountCmd').textContent = `net use Z: "${davClean}" /user:dropcraft ${pinVal}`;
     $('linuxMountCmd').textContent = `gio mount "dav://${location.host}/dav/"  # 用户名 dropcraft 密码 ${pinVal}`;
     $('tunWarnBox').style.display = info.hasTunProxy ? 'block' : 'none';
@@ -563,7 +554,7 @@
 
   function renderBreadcrumbs() {
     const parts = currentDir ? currentDir.split('/').filter(Boolean) : [];
-    let html = `<span class="crumb" data-dir="">🏠 根目录</span>`;
+    let html = `<span class="crumb" data-dir="">📁 共享文件夹</span>`;
     let acc = '';
     for (const p of parts) {
       acc = acc ? acc + '/' + p : p;
@@ -575,7 +566,7 @@
   function renderFiles(entries) {
     const el = $('fileList');
     if (!entries.length) {
-      el.innerHTML = `<div style="padding:28px;text-align:center;color:var(--muted);font-size:12.5px;">当前目录为空，可拖入文件或点击「新建文件夹」</div>`;
+      el.innerHTML = `<div style="padding:28px;text-align:center;color:var(--muted);font-size:12.5px;">当前文件夹为空，可拖入文件或点击「新建文件夹」</div>`;
       return;
     }
     el.innerHTML = entries.map(item => {
@@ -612,7 +603,7 @@
     }
     setTimeout(() => { $('uploadProgress').style.display = 'none'; }, 1000);
     await loadFiles(currentDir);
-    showToast(`✅ 已上传 ${files.length} 个文件`);
+    showToast(`已上传 ${files.length} 个文件`);
   }
 
   function uploadSingleStreaming(file, relPath, idx, total) {
@@ -636,11 +627,11 @@
           $('uploadBar').style.width = '100%';
           resolve();
         } else {
-          showToast('❌ 上传失败: ' + (xhr.responseText || xhr.status));
+          showToast('上传失败: ' + (xhr.responseText || xhr.status));
           reject(new Error(xhr.responseText || xhr.status));
         }
       };
-      xhr.onerror = () => { showToast('❌ 上传网络中断'); reject(new Error('network error')); };
+      xhr.onerror = () => { showToast('上传网络中断'); reject(new Error('network error')); };
       xhr.send(file);
     });
   }
@@ -682,7 +673,7 @@
   function renderMessages(msgs) {
     const el = $('msgList');
     if (!msgs || !msgs.length) {
-      el.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);font-size:12px;">暂无实时消息，发送一条文字或代码片段试试</div>`;
+      el.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);font-size:12px;">暂无留言，发送一条文字或代码片段试试</div>`;
       return;
     }
     el.innerHTML = msgs.map(m => renderSingleMessageHtml(m)).join('');
@@ -709,7 +700,7 @@
   async function sendMessage() {
     const content = $('msgInput').value;
     if (!content.trim()) return;
-    const sender = $('senderInput').value.trim() || localStorage.getItem('dropcraft_sender') || 'Web 工作台';
+    const sender = $('senderInput').value.trim() || localStorage.getItem('dropcraft_sender') || '浏览器端';
     localStorage.setItem('dropcraft_sender', sender);
     const res = await apiFetch('/api/messages', {
       method: 'POST',
@@ -732,7 +723,7 @@
     ws = new WebSocket(`${proto}://${location.host}/ws?pin=${encodeURIComponent(activePin)}`);
     ws.onopen = () => {
       $('wsDot').classList.add('ok');
-      $('wsLabel').textContent = '实时同步已连接';
+      $('wsLabel').textContent = '实时同步中';
     };
     ws.onmessage = ev => {
       try {
@@ -756,15 +747,9 @@
   $('btnUnlock').onclick = () => unlockWithPin($('pinInput').value);
   $('pinInput').onkeydown = e => { if (e.key === 'Enter') unlockWithPin($('pinInput').value); };
 
-  document.querySelectorAll('.segBtn').forEach(btn => {
-    btn.onclick = () => {
-      document.querySelectorAll('.segBtn').forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const tab = btn.dataset.tab;
-      $('workbenchView').style.display = tab === 'workbench' ? 'grid' : 'none';
-      $('connectView').style.display = tab === 'connect' ? 'block' : 'none';
-    };
-  });
+  $('btnOpenGuide').onclick = () => { $('guideModal').style.display = 'flex'; };
+  $('btnCloseGuide').onclick = () => { $('guideModal').style.display = 'none'; };
+  $('guideModal').onclick = e => { if (e.target === $('guideModal')) $('guideModal').style.display = 'none'; };
 
   $('btnRefreshFiles').onclick = () => loadFiles(currentDir);
   $('btnPickUpload').onclick = () => $('filePicker').click();
@@ -785,7 +770,7 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: rel })
     });
-    if (res.ok) { await loadFiles(currentDir); showToast('📁 文件夹已创建'); }
+    if (res.ok) { await loadFiles(currentDir); showToast('文件夹已创建'); }
     else showToast('❌ ' + await res.text());
   };
 
@@ -820,8 +805,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: oldRel, to: newRel })
       });
-      if (r.ok) { await loadFiles(currentDir); showToast('✏️ 已重命名'); }
-      else showToast('❌ ' + await r.text());
+      if (r.ok) { await loadFiles(currentDir); showToast('已重命名'); }
+      else showToast('❌ ' + await res.text());
       return;
     }
     const delEl = e.target.closest('[data-del]');
@@ -832,8 +817,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: delEl.dataset.del })
       });
-      if (r.ok) { await loadFiles(currentDir); showToast('🗑️ 已删除'); }
-      else showToast('❌ ' + await r.text());
+      if (r.ok) { await loadFiles(currentDir); showToast('已删除'); }
+      else showToast('❌ ' + await res.text());
     }
   };
 
@@ -850,7 +835,7 @@
     }
   };
   $('btnClearMsgs').onclick = async () => {
-    if (!confirm('清空所有消息记录？')) return;
+    if (!confirm('清空所有留言记录？')) return;
     await apiFetch('/api/messages/clear', { method: 'POST' });
     await loadMessages();
   };
@@ -864,7 +849,8 @@
     }
   };
 
-  $('connectView').onclick = e => {
+  $('guideModal').onclick = e => {
+    if (e.target === $('guideModal')) { $('guideModal').style.display = 'none'; return; }
     const cpId = e.target.closest('[data-copy]');
     if (cpId) { copyText($(cpId.dataset.copy).textContent); return; }
     const cpRaw = e.target.closest('[data-copy-raw]');
@@ -877,7 +863,7 @@
       const data = await r.json();
       activePin = data.pin;
       await loadWorkspace();
-      showToast('🔑 已刷新 6 位访问码');
+      showToast('已更换 6 位访问码');
     }
   };
 

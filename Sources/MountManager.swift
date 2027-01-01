@@ -65,7 +65,7 @@ final class MountManager: ObservableObject {
         return mountsBaseDir.appendingPathComponent(folder, isDirectory: true)
     }
 
-    func mount(target: SavedMountTarget, forceRemount: Bool = false) {
+    func mount(target: SavedMountTarget, forceRemount: Bool = false, openInFinder: Bool = false) {
         let mp = mountPointURL(for: target)
         isWorking = true
         let prevCount = mountedStates[target.id]?.remountCount ?? 0
@@ -87,6 +87,9 @@ final class MountManager: ObservableObject {
                     remountCount: newCount,
                     lastUpdatedAt: Date()
                 )
+                if openInFinder && result.mounted {
+                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: mp.path)
+                }
             }
         }
     }
@@ -98,9 +101,10 @@ final class MountManager: ObservableObject {
             let ok = Self.forceUnmountSync(mountPoint: mp.path)
             Task { @MainActor in
                 self?.isWorking = false
-                if var st = self?.mountedStates[target.id] {
-                    st.isMounted = !ok ? st.isMounted : false
-                    st.lastCheckMessage = ok ? "已卸载磁盘" : "卸载失败，可能正被 Finder 占用"
+                if ok {
+                    self?.mountedStates.removeValue(forKey: target.id)
+                } else if var st = self?.mountedStates[target.id] {
+                    st.lastCheckMessage = "断开失败，文件夹可能正被访达占用"
                     st.lastUpdatedAt = Date()
                     self?.mountedStates[target.id] = st
                 }

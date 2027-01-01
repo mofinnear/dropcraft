@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-let DROPCRAFT_VERSION = "1.0.0"
+let DROPCRAFT_VERSION = "1.1.0"
 let DROPCRAFT_DEFAULT_PORT: UInt16 = 17910
 
 // MARK: - API & Workspace Models

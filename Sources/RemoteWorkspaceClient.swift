@@ -3,6 +3,7 @@ import Foundation
 @MainActor
 final class RemoteWorkspaceClient: ObservableObject {
     @Published var isConnected: Bool = false
+    @Published var activeTargetId: UUID? = nil
     @Published var activeHost: String = ""
     @Published var activePort: UInt16 = DROPCRAFT_DEFAULT_PORT
     @Published var activePin: String = ""
@@ -10,26 +11,30 @@ final class RemoteWorkspaceClient: ObservableObject {
     @Published var currentDir: String = ""
     @Published var entries: [RemoteFileEntry] = []
     @Published var messages: [DropMessage] = []
-    @Published var statusMessage: String = "未连接工作台"
+    @Published var statusMessage: String = "未连接"
     @Published var uploadStatus: String = ""
+
+    var onShareInfoLoaded: ((UUID, ShareInfoPayload) -> Void)?
 
     private var wsTask: URLSessionWebSocketTask?
     private var reconnectWork: DispatchWorkItem?
     private var candidateHosts: [String] = []
 
-    func connect(hosts: [String], port: UInt16, pin: String) {
+    func connect(hosts: [String], port: UInt16, pin: String, targetId: UUID? = nil) {
         disconnect()
         candidateHosts = hosts
+        activeTargetId = targetId
         activePort = port
         activePin = pin
-        statusMessage = "正在选路连接工作台…"
+        statusMessage = "正在连接对方文件夹…"
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let reachable = MountManager.probeReachableHostSync(hosts: hosts, port: port)
             Task { @MainActor in
                 guard let self else { return }
                 guard let best = reachable else {
-                    self.statusMessage = "连接失败：无法连通 \(hosts.joined(separator: " / ")):\(port)"
+                    self.activeTargetId = nil
+                    self.statusMessage = "连接失败：对方未开启共享或网络不可达"
                     return
                 }
                 self.activeHost = best
@@ -44,6 +49,7 @@ final class RemoteWorkspaceClient: ObservableObject {
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
         isConnected = false
+        activeTargetId = nil
         shareInfo = nil
         entries = []
         messages = []
@@ -66,14 +72,17 @@ final class RemoteWorkspaceClient: ObservableObject {
                 guard let http = resp as? HTTPURLResponse else { return }
                 if http.statusCode != 200 {
                     let msg = data.flatMap { String(data: $0, encoding: .utf8) } ?? "HTTP \(http.statusCode)"
-                    self.statusMessage = "鉴权失败: \(msg)"
+                    self.statusMessage = "访问码校验未通过：\(msg)"
                     return
                 }
                 if let data, let info = try? JSONDecoder().decode(ShareInfoPayload.self, from: data) {
                     self.shareInfo = info
+                    if let tid = self.activeTargetId {
+                        self.onShareInfoLoaded?(tid, info)
+                    }
                 }
                 self.isConnected = true
-                self.statusMessage = "已连 \(host):\(port)"
+                self.statusMessage = "已连接"
                 self.refreshFiles(dir: "")
                 self.refreshMessages()
                 self.openWebSocket()
