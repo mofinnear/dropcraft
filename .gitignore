@@ -1,0 +1,6 @@
+target/
+dist/
+.build/
+.DS_Store
+*.log
+.dropcraft_messages.json
