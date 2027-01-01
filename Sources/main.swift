@@ -1385,7 +1385,7 @@ enum DropCraftEntry {
 
     static func runSelfTest() {
         // 0. Version & plain numeric port formatting
-        guard DROPCRAFT_VERSION == "1.1.1",
+        guard DROPCRAFT_VERSION == "1.2.0",
               String(DROPCRAFT_DEFAULT_PORT) == "17910",
               DropCraftStore.launchAgentPlistURL().lastPathComponent == "io.github.mofinnear.dropcraft.plist" else {
             fputs("FAIL: version, port, or launchAgent plist path mismatch\n", stderr)

@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 mod auth;
 mod autostart;
 mod clash_fix;
@@ -5,6 +7,8 @@ mod mcp;
 mod messages;
 mod sandbox;
 mod webdav;
+#[cfg(target_os = "windows")]
+mod win_gui;
 
 use auth::{extract_pin_from_request, unauthorized_response, AuthGuard, AuthVerdict};
 use axum::{
@@ -160,6 +164,7 @@ pub struct AppState {
     pub port: u16,
     pub host_name: String,
     pub share_name: String,
+    pub focus_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn now_ms_from_system(t: std::time::SystemTime) -> u64 {
@@ -343,7 +348,13 @@ fn format_host_url(ip: IpAddr, port: u16) -> String {
 fn open_in_browser(url: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd").args(["/C", "start", "", url]).spawn().is_ok()
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
     }
     #[cfg(target_os = "macos")]
     {
@@ -353,6 +364,34 @@ fn open_in_browser(url: &str) -> bool {
     {
         Command::new("xdg-open").arg(url).spawn().is_ok()
     }
+}
+
+#[cfg(target_os = "windows")]
+fn post_local_focus(probe_ip: IpAddr, port: u16) -> bool {
+    let addr = SocketAddr::new(probe_ip, port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let host_hdr = match probe_ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    let req = format!(
+        "POST /api/local-focus HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(512);
+    let _ = stream.take(4 * 1024).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let Some((hdr, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    (hdr.starts_with("HTTP/1.1 200") || hdr.starts_with("HTTP/1.0 200"))
+        && body.contains("\"ok\":true")
 }
 
 pub(crate) fn probe_existing_dropcraft(probe_ip: IpAddr, port: u16) -> Option<HealthResponse> {
@@ -555,6 +594,21 @@ async fn local_pin_refresh_handler(
     let next = generate_pin();
     *state.pin.write().await = next.clone();
     Json(PinRefreshResp { pin: next }).into_response()
+}
+
+async fn local_focus_handler(
+    State(state): State<Arc<AppState>>,
+    ci: Option<ConnectInfo<SocketAddr>>,
+) -> Response {
+    if !is_loopback_connect_info(ci.as_ref()) {
+        return (StatusCode::FORBIDDEN, "仅允许本机回环唤醒窗口").into_response();
+    }
+    if let Some(notify) = &state.focus_notifier {
+        notify();
+        (StatusCode::OK, "{\"ok\":true}").into_response()
+    } else {
+        (StatusCode::OK, "{\"ok\":false,\"headless\":true}").into_response()
+    }
 }
 
 #[derive(Deserialize)]
@@ -981,6 +1035,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(health_handler))
         .route("/api/local-info", get(local_info_handler))
         .route("/api/local-pin/refresh", post(local_pin_refresh_handler))
+        .route("/api/local-focus", post(local_focus_handler))
         .route("/api/auth", post(auth_handler))
         .route("/api/info", get(info_handler))
         .route("/api/files", get(files_list_handler))
@@ -1002,8 +1057,44 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-#[tokio::main]
-async fn main() {
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli() {
+    use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+
+    let mut has_cli_flag = false;
+    let mut is_mcp = false;
+    for arg in std::env::args_os().skip(1) {
+        let s = arg.to_string_lossy();
+        if s == "--mcp" {
+            is_mcp = true;
+        }
+        if matches!(
+            s.as_ref(),
+            "--fix-clash"
+                | "--install-autostart"
+                | "--uninstall-autostart"
+                | "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+                | "--open-only"
+        ) {
+            has_cli_flag = true;
+        }
+    }
+    if has_cli_flag && !is_mcp {
+        unsafe {
+            if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+                AttachConsole(0xFFFF_FFFF);
+            }
+        }
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_cli();
+
     let args = Args::parse();
 
     if args.mcp {
@@ -1082,9 +1173,14 @@ async fn main() {
     if args.open_only {
         if let Some(existing) = probe_existing_dropcraft(probe_ip, args.port) {
             println!(
-                "[DropCraft] 检测到已运行实例 (PID {} · {})，正在打开浏览器: {}",
+                "[DropCraft] 检测到已运行实例 (PID {} · {})，正在唤醒窗口: {}",
                 existing.pid, existing.share_name, local_url
             );
+            #[cfg(target_os = "windows")]
+            if !post_local_focus(probe_ip, args.port) {
+                let _ = open_in_browser(&local_url);
+            }
+            #[cfg(not(target_os = "windows"))]
             let _ = open_in_browser(&local_url);
             return;
         }
@@ -1097,7 +1193,7 @@ async fn main() {
     } else if args.open {
         true
     } else {
-        // Default: open browser automatically when launched directly without --no-open
+        // Default: open UI automatically when launched directly without --no-open
         true
     };
 
@@ -1107,8 +1203,15 @@ async fn main() {
             existing.pid, existing.share_name
         );
         if should_open_browser {
-            println!("[DropCraft] 正在打开控制页: {local_url}");
-            let _ = open_in_browser(&local_url);
+            #[cfg(target_os = "windows")]
+            if !post_local_focus(probe_ip, args.port) {
+                let _ = open_in_browser(&local_url);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                println!("[DropCraft] 正在打开控制页: {local_url}");
+                let _ = open_in_browser(&local_url);
+            }
         }
         return;
     }
@@ -1158,50 +1261,75 @@ async fn main() {
     let host_name = local_hostname();
     let bind_addr = SocketAddr::new(bind_ip, args.port);
 
-    // Bind TCP port BEFORE printing ready banner!
-    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            if let Some(owner) = describe_port_owner(args.port) {
-                eprintln!(
-                    "[DropCraft ERROR] 端口 {} 已被 {} 占用 ({e})，可换用 --port 17911。",
-                    args.port, owner
-                );
-            } else {
-                eprintln!("[DropCraft ERROR] 绑定监听地址 {bind_addr} 失败: {e}");
-            }
-            std::process::exit(1);
-        }
+    #[cfg(target_os = "windows")]
+    let (event_loop, gui_proxy) = win_gui::create_event_loop();
+    #[cfg(target_os = "windows")]
+    let focus_notifier: Option<Arc<dyn Fn() + Send + Sync>> = {
+        let proxy = gui_proxy.clone();
+        Some(Arc::new(move || {
+            let _ = proxy.send_event(win_gui::GuiEvent::ShowWindow);
+        }))
     };
+    #[cfg(not(target_os = "windows"))]
+    let focus_notifier: Option<Arc<dyn Fn() + Send + Sync>> = None;
 
-    let state = Arc::new(AppState {
-        sandbox,
-        messages: MessageStore::load(messages_path),
-        auth_guard: AuthGuard::new(),
-        pin: RwLock::new(pin.clone()),
-        port: args.port,
-        host_name: host_name.clone(),
-        share_name: share_name.clone(),
-    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("[DropCraft ERROR] 初始化异步运行时失败: {e}");
+            std::process::exit(1);
+        });
 
-    let app = build_router(state.clone());
-    let server_handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
-            eprintln!("[DropCraft ERROR] 服务异常退出: {e}");
+    let (state, server_handle) = rt.block_on(async {
+        // Bind TCP port BEFORE printing ready banner!
+        let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                if let Some(owner) = describe_port_owner(args.port) {
+                    eprintln!(
+                        "[DropCraft ERROR] 端口 {} 已被 {} 占用 ({e})，可换用 --port 17911。",
+                        args.port, owner
+                    );
+                } else {
+                    eprintln!("[DropCraft ERROR] 绑定监听地址 {bind_addr} 失败: {e}");
+                }
+                std::process::exit(1);
+            }
+        };
+
+        let state = Arc::new(AppState {
+            sandbox,
+            messages: MessageStore::load(messages_path),
+            auth_guard: AuthGuard::new(),
+            pin: RwLock::new(pin.clone()),
+            port: args.port,
+            host_name: host_name.clone(),
+            share_name: share_name.clone(),
+            focus_notifier,
+        });
+
+        let app = build_router(state.clone());
+        let server_handle = tokio::spawn(async move {
+            if let Err(e) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            {
+                eprintln!("[DropCraft ERROR] 服务异常退出: {e}");
+            }
+        });
+
+        for _ in 0..20 {
+            if probe_existing_dropcraft(probe_ip, args.port).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    });
 
-    for _ in 0..20 {
-        if probe_existing_dropcraft(probe_ip, args.port).is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+        (state, server_handle)
+    });
 
     let addrs = detect_addresses();
     let (one_click_url, webdav_url, _) = build_connection_urls(&addrs, args.port, &pin);
@@ -1228,11 +1356,26 @@ async fn main() {
     println!("============================================================");
     let _ = std::io::stdout().flush();
 
-    if should_open_browser {
-        let _ = open_in_browser(&local_url);
+    #[cfg(target_os = "windows")]
+    {
+        let webview_url = match probe_ip {
+            IpAddr::V4(v4) => format!("http://{v4}:{}/?pin={pin}", args.port),
+            IpAddr::V6(v6) => format!("http://[{v6}]:{}/?pin={pin}", args.port),
+        };
+        std::thread::spawn(move || {
+            let _ = rt.block_on(server_handle);
+        });
+        win_gui::run_event_loop(event_loop, gui_proxy, webview_url, args.no_open);
     }
 
-    let _ = server_handle.await;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if should_open_browser {
+            let _ = open_in_browser(&local_url);
+        }
+
+        let _ = rt.block_on(server_handle);
+    }
 }
 
 #[cfg(test)]
@@ -1256,6 +1399,7 @@ mod tests {
             port: 17910,
             host_name: "TestHost".into(),
             share_name: "Share".into(),
+            focus_notifier: None,
         });
         (dir, state)
     }
@@ -1580,5 +1724,71 @@ mod tests {
             .unwrap();
         let files_body = read_body_string(files_res).await;
         assert!(!files_body.contains(INTERNAL_MESSAGES_FILE));
+    }
+
+    #[tokio::test]
+    async fn test_local_focus_loopback_only() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = TempDir::new().unwrap();
+        let sandbox = SandboxRoot::new(dir.path()).unwrap();
+        let msg_path = dir.path().join(INTERNAL_MESSAGES_FILE);
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = called.clone();
+        let state = Arc::new(AppState {
+            sandbox,
+            messages: MessageStore::load(msg_path),
+            auth_guard: AuthGuard::new(),
+            pin: RwLock::new("123456".to_string()),
+            port: 17910,
+            host_name: "TestHost".into(),
+            share_name: "Share".into(),
+            focus_notifier: Some(Arc::new(move || {
+                called_clone.store(true, Ordering::SeqCst);
+            })),
+        });
+        let app = build_router(state);
+
+        // Without ConnectInfo -> 403 Forbidden
+        let no_ci = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/local-focus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_ci.status(), StatusCode::FORBIDDEN);
+        assert!(!called.load(Ordering::SeqCst));
+
+        // Non-loopback ConnectInfo -> 403 Forbidden
+        let mut req_remote = Request::builder()
+            .method(Method::POST)
+            .uri("/api/local-focus")
+            .body(Body::empty())
+            .unwrap();
+        req_remote
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 54321))));
+        let remote_res = app.clone().oneshot(req_remote).await.unwrap();
+        assert_eq!(remote_res.status(), StatusCode::FORBIDDEN);
+        assert!(!called.load(Ordering::SeqCst));
+
+        // Loopback ConnectInfo -> 200 OK and invokes notifier
+        let mut req_local = Request::builder()
+            .method(Method::POST)
+            .uri("/api/local-focus")
+            .body(Body::empty())
+            .unwrap();
+        req_local
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+        let local_res = app.oneshot(req_local).await.unwrap();
+        assert_eq!(local_res.status(), StatusCode::OK);
+        assert_eq!(read_body_string(local_res).await, "{\"ok\":true}");
+        assert!(called.load(Ordering::SeqCst));
     }
 }

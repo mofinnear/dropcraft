@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRCS=("$ROOT/Sources"/*.swift)
-VERSION="${DROPCRAFT_VERSION:-1.1.1}"
+VERSION="${DROPCRAFT_VERSION:-1.2.0}"
 MODE="install"
 DIST_DIR="$ROOT/dist"
 
