@@ -9,9 +9,9 @@ use axum::{
 };
 use futures_util::StreamExt;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
@@ -450,6 +450,70 @@ async fn handle_get_or_head(
     builder.body(Body::from_stream(stream)).unwrap()
 }
 
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub async fn cleanup_stale_upload_temps(root: PathBuf, max_age: Duration) -> usize {
+    tokio::task::spawn_blocking(move || {
+        let now = SystemTime::now();
+        let mut removed = 0usize;
+        let mut queue = vec![root];
+        while let Some(dir) = queue.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if ft.is_dir() {
+                    queue.push(path);
+                    continue;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(".dropcraft_upload_") && name_str.ends_with(".tmp") {
+                    if let Ok(meta) = entry.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            if now.duration_since(modified).unwrap_or_default() > max_age {
+                                if std::fs::remove_file(&path).is_ok() {
+                                    removed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        removed
+    })
+    .await
+    .unwrap_or(0)
+}
+
 pub async fn stream_body_to_file(body: Body, target: &Path) -> Result<u64, String> {
     let parent = target
         .parent()
@@ -457,6 +521,8 @@ pub async fn stream_body_to_file(body: Body, target: &Path) -> Result<u64, Strin
     let tmp_name = format!(".dropcraft_upload_{}.tmp", Uuid::new_v4());
     let tmp_path = parent.join(tmp_name);
 
+    // Declare guard before file/writer so Drop closes the file handle before unlinking tmp_path.
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let file = tokio::fs::File::create(&tmp_path)
         .await
         .map_err(|e| format!("创建临时上传文件失败: {e}"))?;
@@ -469,30 +535,24 @@ pub async fn stream_body_to_file(body: Body, target: &Path) -> Result<u64, Strin
             Ok(chunk) => {
                 total_written += chunk.len() as u64;
                 if let Err(e) = writer.write_all(&chunk).await {
-                    drop(writer);
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
                     return Err(format!("写入文件失败: {e}"));
                 }
             }
             Err(e) => {
-                drop(writer);
-                let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(format!("接收上传流中断: {e}"));
             }
         }
     }
 
     if let Err(e) = writer.flush().await {
-        drop(writer);
-        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(format!("刷新文件缓冲失败: {e}"));
     }
     drop(writer);
 
     if let Err(e) = tokio::fs::rename(&tmp_path, target).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(format!("提交目标文件失败: {e}"));
     }
+    tmp_guard.disarm();
 
     Ok(total_written)
 }
@@ -610,6 +670,15 @@ fn copy_dir_recursive_sandboxed(src: &Path, dst: &Path, root: &Path) -> Result<(
     Ok(())
 }
 
+async fn remove_path_any(path: &Path) -> std::io::Result<()> {
+    let meta = tokio::fs::symlink_metadata(path).await?;
+    if !meta.file_type().is_symlink() && meta.is_dir() {
+        tokio::fs::remove_dir_all(path).await
+    } else {
+        tokio::fs::remove_file(path).await
+    }
+}
+
 async fn handle_move_or_copy(
     state: &AppState,
     headers: &HeaderMap,
@@ -650,29 +719,30 @@ async fn handle_move_or_copy(
         .unwrap_or(true);
 
     let dst_exists = tokio::fs::symlink_metadata(&dst).await.is_ok();
+    let mut swap_path: Option<PathBuf> = None;
     if dst_exists {
         if !overwrite {
             return (StatusCode::PRECONDITION_FAILED, "目标已存在且 Overwrite=F").into_response();
         }
-        let rm_res = if tokio::fs::metadata(&dst).await.map(|m| m.is_dir()).unwrap_or(false) {
-            tokio::fs::remove_dir_all(&dst).await
-        } else {
-            tokio::fs::remove_file(&dst).await
+        let Some(dst_parent) = dst.parent() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "无效的目标父目录").into_response();
         };
-        if let Err(e) = rm_res {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("覆盖旧目标失败: {e}")).into_response();
+        let bak_path = dst_parent.join(format!(".dropcraft_swap_{}.bak", Uuid::new_v4()));
+        if let Err(e) = tokio::fs::rename(&dst, &bak_path).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("暂存旧目标失败: {e}")).into_response();
         }
+        swap_path = Some(bak_path);
     }
 
-    if is_move {
-        if let Err(e) = tokio::fs::rename(&src, &dst).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("移动失败: {e}")).into_response();
-        }
+    let op_res: Result<(), String> = if is_move {
+        tokio::fs::rename(&src, &dst)
+            .await
+            .map_err(|e| format!("移动失败: {e}"))
     } else {
         let root = state.sandbox.root().to_path_buf();
         let src_c = src.clone();
         let dst_c = dst.clone();
-        let res = tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             let meta = std::fs::metadata(&src_c).map_err(|e| format!("读取源文件失败: {e}"))?;
             if meta.is_dir() {
                 copy_dir_recursive_sandboxed(&src_c, &dst_c, &root)
@@ -682,12 +752,27 @@ async fn handle_move_or_copy(
                     .map_err(|e| format!("复制文件失败: {e}"))
             }
         })
-        .await;
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("任务失败: {e}")).into_response(),
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => Err(format!("任务失败: {e}")),
         }
+    };
+
+    if let Err(err_msg) = op_res {
+        if let Some(bak) = &swap_path {
+            if tokio::fs::symlink_metadata(&dst).await.is_ok() {
+                let _ = remove_path_any(&dst).await;
+            }
+            let _ = tokio::fs::rename(bak, &dst).await;
+        } else if !is_move && tokio::fs::symlink_metadata(&dst).await.is_ok() {
+            let _ = remove_path_any(&dst).await;
+        }
+        return (StatusCode::INTERNAL_SERVER_ERROR, err_msg).into_response();
+    }
+
+    if let Some(bak) = &swap_path {
+        let _ = remove_path_any(bak).await;
     }
 
     state.messages.notify_files_changed(&dest_rel);

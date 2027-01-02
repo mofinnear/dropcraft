@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
+
+static MSG_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const MAX_STORED_MESSAGES: usize = 500;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024; // 256 KiB per message
@@ -89,17 +92,18 @@ impl MessageStore {
             timestamp_ms: now_ms(),
         };
 
-        let snapshot = {
+        {
             let mut guard = self.messages.write().await;
-            guard.push(msg.clone());
-            if guard.len() > MAX_STORED_MESSAGES {
-                let overflow = guard.len() - MAX_STORED_MESSAGES;
-                guard.drain(0..overflow);
+            let mut next = guard.clone();
+            next.push(msg.clone());
+            if next.len() > MAX_STORED_MESSAGES {
+                let overflow = next.len() - MAX_STORED_MESSAGES;
+                next.drain(0..overflow);
             }
-            guard.clone()
-        };
+            self.persist_snapshot(&next)?;
+            *guard = next;
+        }
 
-        self.persist_snapshot(&snapshot)?;
         self.broadcast_event(WsEvent {
             msg_type: "message_created".into(),
             message: Some(msg.clone()),
@@ -110,14 +114,19 @@ impl MessageStore {
     }
 
     pub async fn delete_one(&self, id: &str) -> Result<bool, String> {
-        let (removed, snapshot) = {
+        let removed = {
             let mut guard = self.messages.write().await;
             let before = guard.len();
-            guard.retain(|m| m.id != id);
-            (guard.len() != before, guard.clone())
+            let mut next = guard.clone();
+            next.retain(|m| m.id != id);
+            let changed = next.len() != before;
+            if changed {
+                self.persist_snapshot(&next)?;
+                *guard = next;
+            }
+            changed
         };
         if removed {
-            self.persist_snapshot(&snapshot)?;
             self.broadcast_event(WsEvent {
                 msg_type: "message_deleted".into(),
                 message: None,
@@ -131,9 +140,9 @@ impl MessageStore {
     pub async fn clear(&self) -> Result<(), String> {
         {
             let mut guard = self.messages.write().await;
+            self.persist_snapshot(&[])?;
             guard.clear();
         }
-        self.persist_snapshot(&[])?;
         self.broadcast_event(WsEvent {
             msg_type: "messages_cleared".into(),
             message: None,
@@ -163,10 +172,64 @@ impl MessageStore {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建消息目录失败: {e}"))?;
         }
         let json = serde_json::to_string_pretty(snapshot).map_err(|e| format!("序列化消息失败: {e}"))?;
-        let tmp_path = self.storage_path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, json).map_err(|e| format!("写入消息临时文件失败: {e}"))?;
-        std::fs::rename(&tmp_path, &self.storage_path)
-            .map_err(|e| format!("提交消息持久化文件失败: {e}"))?;
+        let pid = std::process::id();
+        let seq = MSG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = self
+            .storage_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(".dropcraft_messages.json");
+        let base = file_name.strip_suffix(".json").unwrap_or(file_name);
+        let tmp_path = self
+            .storage_path
+            .with_file_name(format!("{base}.{pid}.{seq}.tmp"));
+
+        if let Err(e) = std::fs::write(&tmp_path, json) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入消息临时文件失败: {e}"));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &self.storage_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("提交消息持久化文件失败: {e}"));
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn test_concurrent_message_persistence_is_serialized_and_atomic() {
+        let dir = TempDir::new().unwrap();
+        let storage_path = dir.path().join(".dropcraft_messages.json");
+        let store = Arc::new(MessageStore::load(storage_path.clone()));
+
+        let mut handles = Vec::new();
+        for i in 0..24 {
+            let s = store.clone();
+            handles.push(tokio::spawn(async move {
+                s.append(format!("User{i}"), "text".into(), format!("msg-{i}"))
+                    .await
+                    .unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let reloaded = MessageStore::load(storage_path);
+        assert_eq!(reloaded.list().await.len(), 24);
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "stale tmp files left behind: {leftover_tmps:?}");
     }
 }

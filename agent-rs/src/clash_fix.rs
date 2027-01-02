@@ -260,8 +260,29 @@ pub fn apply_clash_bypass(
         backup_path_str = Some(bak_path.to_string_lossy().into_owned());
     }
 
-    fs::write(&merge_path, outcome.merged.as_bytes())
-        .map_err(|e| format!("写入 {} 失败: {e}", merge_path.display()))?;
+    let file_name = merge_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Merge.yaml");
+    let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4());
+    let tmp_path = merge_path.with_file_name(tmp_name);
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建临时配置文件 {} 失败: {e}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(outcome.merged.as_bytes()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("写入临时配置文件 {} 失败: {e}", tmp_path.display()));
+        }
+        if let Err(e) = f.sync_all() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("刷盘临时配置文件 {} 失败: {e}", tmp_path.display()));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, &merge_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("原子替换 {} 失败: {e}", merge_path.display()));
+    }
 
     let msg = match &backup_path_str {
         Some(bak) => format!(

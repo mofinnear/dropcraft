@@ -157,14 +157,18 @@ pub fn run_event_loop(
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
     let _ = tray_menu.append(&quit_item);
 
-    let mut tray_icon = TrayIconBuilder::new()
+    let tray_result = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("DropCraft — 共享文件夹与实时留言板")
         .with_menu_on_left_click(false)
         .with_menu_on_right_click(true)
         .with_icon(load_tray_icon())
-        .build()
-        .ok();
+        .build();
+    let tray_failed = tray_result.is_err();
+    if let Err(ref err) = tray_result {
+        eprintln!("[DropCraft WARN] 创建系统托盘图标失败，将强制显示主窗口: {err}");
+    }
+    let mut tray_icon = tray_result.ok();
 
     let win_icon = load_window_icon();
     let window = WindowBuilder::new()
@@ -188,7 +192,7 @@ pub fn run_event_loop(
     let has_webview = webview.is_some();
     let mut last_edge_launch: Option<Instant> = None;
 
-    if !start_hidden {
+    if !start_hidden || tray_failed {
         show_or_launch(&window, has_webview, &url, &mut last_edge_launch);
     }
 

@@ -59,7 +59,9 @@ impl SandboxRoot {
     pub fn is_internal_hidden_name(name: &str) -> bool {
         name == INTERNAL_MESSAGES_FILE
             || name == ".dropcraft_messages.json.tmp"
+            || name.starts_with(".dropcraft_messages.")
             || name.starts_with(".dropcraft_upload_")
+            || name.starts_with(".dropcraft_swap_")
     }
 
     /// Parses and validates a relative path (URL-encoded or plain) into clean path segments.

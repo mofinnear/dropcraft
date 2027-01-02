@@ -1385,7 +1385,7 @@ enum DropCraftEntry {
 
     static func runSelfTest() {
         // 0. Version & plain numeric port formatting
-        guard DROPCRAFT_VERSION == "1.2.0",
+        guard DROPCRAFT_VERSION == "1.2.1",
               String(DROPCRAFT_DEFAULT_PORT) == "17910",
               DropCraftStore.launchAgentPlistURL().lastPathComponent == "io.github.mofinnear.dropcraft.plist" else {
             fputs("FAIL: version, port, or launchAgent plist path mismatch\n", stderr)
@@ -1441,7 +1441,14 @@ enum DropCraftEntry {
             exit(1)
         }
 
-        // 4. Verify bundled dropcraft-agent if running inside .app bundle
+        // 4. Verify runProcessSync timeout protection
+        let sleepRes = MountManager.runProcessSync("/bin/sleep", args: ["5"], timeout: 0.25)
+        guard sleepRes.code == -1 else {
+            fputs("FAIL: runProcessSync timeout should fail with code -1, got \(sleepRes.code)\n", stderr)
+            exit(1)
+        }
+
+        // 5. Verify bundled dropcraft-agent if running inside .app bundle
         var agentStatus = "not_bundled"
         if let exec = HostRunner.agentExecutableURL() {
             let p = Process()

@@ -96,21 +96,33 @@ pub fn handle_mcp_line(line: &str) -> Option<String> {
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (result_json, is_error) = execute_tool(name, &args);
-            let text = serde_json::to_string_pretty(&result_json).unwrap_or_else(|_| result_json.to_string());
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": text
+            match execute_tool(name, &args) {
+                Ok((result_json, is_error)) => {
+                    let text = serde_json::to_string_pretty(&result_json)
+                        .unwrap_or_else(|_| result_json.to_string());
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": text
+                                }
+                            ],
+                            "isError": is_error
                         }
-                    ],
-                    "isError": is_error
+                    })
                 }
-            })
+                Err((code, message)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": code,
+                        "message": message
+                    }
+                }),
+            }
         }
         _ => json!({
             "jsonrpc": "2.0",
@@ -196,18 +208,29 @@ fn mcp_tools_schema() -> Value {
     ])
 }
 
-fn parse_port(args: &Value) -> u16 {
-    args.get("port")
-        .and_then(|v| v.as_u64())
-        .and_then(|p| u16::try_from(p).ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(DEFAULT_PORT)
+fn parse_port(args: &Value) -> Result<u16, (i64, String)> {
+    match args.get("port") {
+        None | Some(Value::Null) => Ok(DEFAULT_PORT),
+        Some(v) => {
+            if let Some(p) = v.as_u64() {
+                if let Ok(port) = u16::try_from(p) {
+                    if port > 0 {
+                        return Ok(port);
+                    }
+                }
+            }
+            Err((
+                -32602,
+                format!("Invalid params: port 必须是 1..=65535 之间的整数，收到: {v}"),
+            ))
+        }
+    }
 }
 
-fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
+fn execute_tool(name: &str, args: &Value) -> Result<(Value, bool), (i64, String)> {
     match name {
         "dropcraft_diagnose_environment" => {
-            let port = parse_port(args);
+            let port = parse_port(args)?;
             let share_dir = args
                 .get("share_dir")
                 .and_then(|v| v.as_str())
@@ -234,7 +257,7 @@ fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
                 .map(|c| json!({ "interface": c.interface, "ip": c.ip.to_string(), "url": format!("http://{}:{}/", c.ip, port) }))
                 .collect();
 
-            (
+            Ok((
                 json!({
                     "os": std::env::consts::OS,
                     "port": port,
@@ -256,10 +279,10 @@ fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
                     "process_names": ["DropCraft", "dropcraft-agent", "dropcraft-agent.exe", "DeskCraft", "deskcraft-agent.exe"],
                 }),
                 false,
-            )
+            ))
         }
         "dropcraft_setup_unattended" => {
-            let port = parse_port(args);
+            let port = parse_port(args)?;
             let share_dir = args
                 .get("share_dir")
                 .and_then(|v| v.as_str())
@@ -291,26 +314,26 @@ fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
             if !dry_run {
                 if !share_dir.exists() {
                     if let Err(e) = std::fs::create_dir_all(&share_dir) {
-                        return (
+                        return Ok((
                             json!({
                                 "ok": false,
                                 "error": format!("创建共享目录 {} 失败: {e}", share_dir.display())
                             }),
                             true,
-                        );
+                        ));
                     }
                     share_created = true;
                 }
                 match SandboxRoot::new(&share_dir) {
                     Ok(sb) => resolved_share = sb.root().to_path_buf(),
                     Err(e) => {
-                        return (
+                        return Ok((
                             json!({
                                 "ok": false,
                                 "error": format!("初始化沙盒共享目录失败: {}", e.message())
                             }),
                             true,
-                        );
+                        ));
                     }
                 }
             }
@@ -352,7 +375,7 @@ fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
                 )
             };
 
-            (
+            Ok((
                 json!({
                     "ok": all_ok,
                     "dryRun": dry_run,
@@ -373,10 +396,10 @@ fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
                     }
                 }),
                 !all_ok,
-            )
+            ))
         }
         "dropcraft_get_share_token" => {
-            let port = parse_port(args);
+            let port = parse_port(args)?;
             match fetch_local_info(port) {
                 Ok(info) => {
                     let pin = info.get("pin").and_then(|v| v.as_str()).unwrap_or("");
@@ -387,7 +410,7 @@ fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
                     let webdav_url = info.get("webdavUrl").and_then(|v| v.as_str()).unwrap_or("");
                     let webdav_url_no_creds = info.get("webdavUrlNoCreds").and_then(|v| v.as_str()).unwrap_or("");
 
-                    (
+                    Ok((
                         json!({
                             "ok": true,
                             "hostName": host_name,
@@ -403,19 +426,19 @@ fn execute_tool(name: &str, args: &Value) -> (Value, bool) {
                             "tailscaleAddresses": info.get("tailscaleAddresses").cloned().unwrap_or_else(|| json!([])),
                         }),
                         false,
-                    )
+                    ))
                 }
-                Err(err) => (
+                Err(err) => Ok((
                     json!({
                         "ok": false,
                         "error": err,
                         "hint": format!("请先启动 DropCraft 服务（端口 {port}），例如 `dropcraft-agent --port {port} --no-open`，或检查端口号是否正确。")
                     }),
                     true,
-                ),
+                )),
             }
         }
-        other => (json!({ "error": format!("Unknown tool: {other}") }), true),
+        other => Ok((json!({ "error": format!("Unknown tool: {other}") }), true)),
     }
 }
 
@@ -484,5 +507,19 @@ mod tests {
         assert!(names.contains(&"dropcraft_diagnose_environment"));
         assert!(names.contains(&"dropcraft_setup_unattended"));
         assert!(names.contains(&"dropcraft_get_share_token"));
+    }
+
+    #[test]
+    fn test_dropcraft_mcp_invalid_port_returns_jsonrpc_error() {
+        for bad_port in ["0", "70000", "-1", "\"17910\"", "true"] {
+            let line = format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"dropcraft_diagnose_environment","arguments":{{"port":{bad_port}}}}}}}"#
+            );
+            let resp_str = handle_mcp_line(&line).unwrap();
+            let resp: Value = serde_json::from_str(&resp_str).unwrap();
+            assert_eq!(resp["id"], 9);
+            assert_eq!(resp["error"]["code"], -32602, "expected -32602 for port={bad_port}, got {resp}");
+            assert!(resp.get("result").is_none());
+        }
     }
 }

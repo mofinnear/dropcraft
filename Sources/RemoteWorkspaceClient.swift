@@ -243,6 +243,9 @@ final class RemoteWorkspaceClient: ObservableObject {
                        let ev = try? JSONDecoder().decode(WsBroadcastEvent.self, from: data) {
                         if ev.type == "files_changed" {
                             self.refreshFiles()
+                        } else if ev.type == "sync_required" {
+                            self.refreshFiles()
+                            self.refreshMessages()
                         } else {
                             self.refreshMessages()
                         }

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 struct MountedShareState: Equatable {
@@ -268,26 +269,112 @@ final class MountManager: ObservableObject {
         }
     }
 
-    private nonisolated static func runProcessSync(_ path: String, args: [String]) -> (code: Int32, stdout: String, stderr: String) {
+    private final class LockedPipeBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var closed = false
+
+        func appendOrFinish(_ chunk: Data, group: DispatchGroup) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if chunk.isEmpty {
+                if !closed {
+                    closed = true
+                    group.leave()
+                }
+                return true
+            }
+            data.append(chunk)
+            return false
+        }
+
+        func markClosedIfNeeded(group: DispatchGroup) {
+            lock.lock()
+            if !closed {
+                closed = true
+                group.leave()
+            }
+            lock.unlock()
+        }
+
+        func snapshotString() -> String {
+            lock.lock()
+            let copy = data
+            lock.unlock()
+            return String(data: copy, encoding: .utf8) ?? ""
+        }
+    }
+
+    nonisolated static func runProcessSync(
+        _ path: String,
+        args: [String],
+        timeout: TimeInterval = 15.0
+    ) -> (code: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        let outBuf = LockedPipeBuffer()
+        let errBuf = LockedPipeBuffer()
+        let ioGroup = DispatchGroup()
+        let exitSema = DispatchSemaphore(value: 0)
+
+        ioGroup.enter()
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if outBuf.appendOrFinish(chunk, group: ioGroup) {
+                handle.readabilityHandler = nil
+            }
+        }
+
+        ioGroup.enter()
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if errBuf.appendOrFinish(chunk, group: ioGroup) {
+                handle.readabilityHandler = nil
+            }
+        }
+
+        proc.terminationHandler = { _ in
+            exitSema.signal()
+        }
+
         do {
             try proc.run()
-            proc.waitUntilExit()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            return (
-                proc.terminationStatus,
-                String(data: outData, encoding: .utf8) ?? "",
-                String(data: errData, encoding: .utf8) ?? ""
-            )
         } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            outBuf.markClosedIfNeeded(group: ioGroup)
+            errBuf.markClosedIfNeeded(group: ioGroup)
             return (-1, "", error.localizedDescription)
         }
+
+        var timedOut = false
+        if exitSema.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            proc.terminate()
+            if exitSema.wait(timeout: .now() + 1.5) == .timedOut, proc.isRunning {
+                Darwin.kill(proc.processIdentifier, SIGKILL)
+                _ = exitSema.wait(timeout: .now() + 1.0)
+            }
+        }
+
+        _ = ioGroup.wait(timeout: .now() + 1.0)
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        errPipe.fileHandleForReading.readabilityHandler = nil
+
+        let outStr = outBuf.snapshotString()
+        let errStr = errBuf.snapshotString()
+
+        if timedOut {
+            let msg = errStr.isEmpty ? "命令执行超时 (\(Int(timeout))s)" : errStr
+            return (-1, outStr, msg)
+        }
+        return (proc.terminationStatus, outStr, errStr)
     }
 }

@@ -507,6 +507,54 @@ fn is_loopback_connect_info(ci: Option<&ConnectInfo<SocketAddr>>) -> bool {
     }
 }
 
+fn is_valid_local_origin(headers: &HeaderMap, port: u16) -> bool {
+    if let Some(sec_fetch_site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        if sec_fetch_site.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    let Some(origin_hdr) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin_str) = origin_hdr.to_str() else {
+        return false;
+    };
+    let normalized = origin_str.trim().trim_end_matches('/').to_ascii_lowercase();
+    let expected = [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
+    ];
+    if expected.iter().any(|allowed| normalized == *allowed) {
+        return true;
+    }
+    if port == 80 {
+        return matches!(
+            normalized.as_str(),
+            "http://127.0.0.1" | "http://localhost" | "http://[::1]"
+        );
+    }
+    false
+}
+
+fn require_local_request(
+    ci: Option<&ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+    port: u16,
+    loopback_msg: &'static str,
+) -> Result<(), Response> {
+    if !is_loopback_connect_info(ci) {
+        return Err((StatusCode::FORBIDDEN, loopback_msg).into_response());
+    }
+    if !is_valid_local_origin(headers, port) {
+        return Err((StatusCode::FORBIDDEN, "跨站 Origin 已拦截").into_response());
+    }
+    Ok(())
+}
+
 fn sandbox_resp(err: SandboxError) -> Response {
     (err.status_code(), err.message().to_string()).into_response()
 }
@@ -571,10 +619,16 @@ async fn build_share_info(state: &AppState) -> ShareInfoResponse {
 
 async fn local_info_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ci: Option<ConnectInfo<SocketAddr>>,
 ) -> Response {
-    if !is_loopback_connect_info(ci.as_ref()) {
-        return (StatusCode::FORBIDDEN, "仅允许本机回环查询本地信息").into_response();
+    if let Err(resp) = require_local_request(
+        ci.as_ref(),
+        &headers,
+        state.port,
+        "仅允许本机回环查询本地信息",
+    ) {
+        return resp;
     }
     Json(build_share_info(&state).await).into_response()
 }
@@ -586,10 +640,16 @@ struct PinRefreshResp {
 
 async fn local_pin_refresh_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ci: Option<ConnectInfo<SocketAddr>>,
 ) -> Response {
-    if !is_loopback_connect_info(ci.as_ref()) {
-        return (StatusCode::FORBIDDEN, "仅允许本机回环刷新访问码").into_response();
+    if let Err(resp) = require_local_request(
+        ci.as_ref(),
+        &headers,
+        state.port,
+        "仅允许本机回环刷新访问码",
+    ) {
+        return resp;
     }
     let next = generate_pin();
     *state.pin.write().await = next.clone();
@@ -598,10 +658,16 @@ async fn local_pin_refresh_handler(
 
 async fn local_focus_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     ci: Option<ConnectInfo<SocketAddr>>,
 ) -> Response {
-    if !is_loopback_connect_info(ci.as_ref()) {
-        return (StatusCode::FORBIDDEN, "仅允许本机回环唤醒窗口").into_response();
+    if let Err(resp) = require_local_request(
+        ci.as_ref(),
+        &headers,
+        state.port,
+        "仅允许本机回环唤醒窗口",
+    ) {
+        return resp;
     }
     if let Some(notify) = &state.focus_notifier {
         notify();
@@ -1014,9 +1080,24 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
     let mut rx = state.messages.events_tx.subscribe();
 
     let writer = tokio::spawn(async move {
-        while let Ok(txt) = rx.recv().await {
-            if sink.send(Message::Text(txt)).await.is_err() {
-                break;
+        loop {
+            match rx.recv().await {
+                Ok(txt) => {
+                    if sink.send(Message::Text(txt)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if sink
+                        .send(Message::Text("{\"type\":\"sync_required\"}".to_string()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -1307,6 +1388,11 @@ fn main() {
             host_name: host_name.clone(),
             share_name: share_name.clone(),
             focus_notifier,
+        });
+
+        let cleanup_root = state.sandbox.root().to_path_buf();
+        tokio::spawn(async move {
+            let _ = webdav::cleanup_stale_upload_temps(cleanup_root, Duration::from_secs(3600)).await;
         });
 
         let app = build_router(state.clone());
@@ -1790,5 +1876,253 @@ mod tests {
         assert_eq!(local_res.status(), StatusCode::OK);
         assert_eq!(read_body_string(local_res).await, "{\"ok\":true}");
         assert!(called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_webdav_move_overwrite_preserves_and_replaces_safely() {
+        let (dir, state) = make_test_state("123456");
+        let app = build_router(state);
+        let auth = basic_auth_header("123456");
+
+        // 1. Seed source & destination files
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri("/dav/src.txt")
+                        .header(header::AUTHORIZATION, &auth)
+                        .body(Body::from("new-data"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri("/dav/dst.txt")
+                        .header(header::AUTHORIZATION, &auth)
+                        .body(Body::from("old-data"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+
+        // 2. Overwrite=F must preserve old-data with 412 Precondition Failed
+        let no_overwrite = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("MOVE")
+                    .uri("/dav/src.txt")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Destination", "http://localhost:17910/dav/dst.txt")
+                    .header("Overwrite", "F")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_overwrite.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(std::fs::read_to_string(dir.path().join("dst.txt")).unwrap(), "old-data");
+
+        // 3. Overwrite=T replaces dst.txt safely and leaves zero .dropcraft_swap_ leftovers
+        let overwrite_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("MOVE")
+                    .uri("/dav/src.txt")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Destination", "http://localhost:17910/dav/dst.txt")
+                    .header("Overwrite", "T")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overwrite_ok.status(), StatusCode::NO_CONTENT);
+        assert_eq!(std::fs::read_to_string(dir.path().join("dst.txt")).unwrap(), "new-data");
+        assert!(!dir.path().join("src.txt").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".dropcraft_swap_"))
+            .collect();
+        assert!(leftovers.is_empty(), "swap backup should be cleaned up: {leftovers:?}");
+
+        // 4. Rollback safety: moving a child onto its own parent fails rename after backing up parent,
+        // and must restore the parent directory and child intact instead of losing old data!
+        std::fs::create_dir_all(dir.path().join("folder")).unwrap();
+        std::fs::write(dir.path().join("folder/keep.txt"), "precious-data").unwrap();
+        let rollback_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("MOVE")
+                    .uri("/dav/folder/keep.txt")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Destination", "http://localhost:17910/dav/folder")
+                    .header("Overwrite", "T")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rollback_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("folder/keep.txt")).unwrap(),
+            "precious-data"
+        );
+
+        // 5. COPY overwrite replaces safely & failed COPY onto parent restores old folder intact
+        std::fs::write(dir.path().join("copy_target.txt"), "old-copy").unwrap();
+        let copy_overwrite = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("COPY")
+                    .uri("/dav/dst.txt")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Destination", "http://localhost:17910/dav/copy_target.txt")
+                    .header("Overwrite", "T")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(copy_overwrite.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("copy_target.txt")).unwrap(),
+            "new-data"
+        );
+
+        let copy_rollback = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("COPY")
+                    .uri("/dav/folder/keep.txt")
+                    .header(header::AUTHORIZATION, &auth)
+                    .header("Destination", "http://localhost:17910/dav/folder")
+                    .header("Overwrite", "T")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(copy_rollback.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("folder/keep.txt")).unwrap(),
+            "precious-data"
+        );
+        // .dropcraft_swap_* must also remain hidden from sandbox access
+        let hidden_check = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/dav/.dropcraft_swap_test.bak")
+                    .header(header::AUTHORIZATION, &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hidden_check.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_webdav_upload_temp_guard_and_stale_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("aborted.bin");
+
+        // Create a body stream that stalls forever after yielding one chunk, then drop the future.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+        tx.send(Ok(axum::body::Bytes::from_static(b"partial")))
+            .await
+            .unwrap();
+        let stalled_stream = tokio_stream_from_rx(rx);
+        let body = Body::from_stream(stalled_stream);
+
+        let fut = webdav::stream_body_to_file(body, &target);
+        assert!(tokio::time::timeout(Duration::from_millis(60), fut).await.is_err());
+
+        // TempFileGuard Drop must have deleted .dropcraft_upload_*.tmp
+        let leftover_uploads: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".dropcraft_upload_"))
+            .collect();
+        assert!(leftover_uploads.is_empty(), "aborted upload temp remained: {leftover_uploads:?}");
+
+        // Test stale cleanup removes old .dropcraft_upload_*.tmp but keeps recent ones
+        let old_tmp = dir.path().join(".dropcraft_upload_stale.tmp");
+        let fresh_tmp = dir.path().join(".dropcraft_upload_fresh.tmp");
+        std::fs::write(&old_tmp, b"old").unwrap();
+        std::fs::write(&fresh_tmp, b"fresh").unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        // Touch fresh_tmp so it's newer than 40ms
+        std::fs::write(&fresh_tmp, b"fresh2").unwrap();
+
+        let cleaned = webdav::cleanup_stale_upload_temps(
+            dir.path().to_path_buf(),
+            Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(cleaned, 1);
+        assert!(!old_tmp.exists());
+        assert!(fresh_tmp.exists());
+    }
+
+    fn tokio_stream_from_rx(
+        mut rx: tokio::sync::mpsc::Receiver<Result<axum::body::Bytes, std::io::Error>>,
+    ) -> impl futures_util::Stream<Item = Result<axum::body::Bytes, std::io::Error>> {
+        futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+    }
+
+    #[tokio::test]
+    async fn test_local_endpoints_origin_csrf_protection() {
+        let (_dir, state) = make_test_state("123456");
+        let app = build_router(state);
+
+        for (method, uri) in [
+            (Method::GET, "/api/local-info"),
+            (Method::POST, "/api/local-pin/refresh"),
+            (Method::POST, "/api/local-focus"),
+        ] {
+            let mut bad_req = Request::builder()
+                .method(method.clone())
+                .uri(uri)
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap();
+            bad_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+            let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(bad_res.status(), StatusCode::FORBIDDEN, "cross-origin should fail on {uri}");
+
+            let mut good_req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::ORIGIN, "http://127.0.0.1:17910")
+                .body(Body::empty())
+                .unwrap();
+            good_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+            let good_res = app.clone().oneshot(good_req).await.unwrap();
+            assert_eq!(good_res.status(), StatusCode::OK, "same-origin should pass on {uri}");
+        }
     }
 }
