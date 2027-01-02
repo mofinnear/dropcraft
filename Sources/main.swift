@@ -201,7 +201,7 @@ final class DropCraftStore: ObservableObject {
                 toast("已开启开机自动启动")
             } catch {
                 refreshLaunchAtLoginStatus()
-                toast("⚠️ 开启开机自启失败：\(error.localizedDescription)")
+                toast("⚠️ 开启开机自启失败：\(DropCraftErrorTranslator.friendly(error))")
             }
         } else {
             Self.runLaunchctl(args: ["bootout", "gui/\(uid)", plistURL.path])
@@ -210,7 +210,7 @@ final class DropCraftStore: ObservableObject {
                     try FileManager.default.removeItem(at: plistURL)
                 } catch {
                     refreshLaunchAtLoginStatus()
-                    toast("⚠️ 关闭开机自启失败：\(error.localizedDescription)")
+                    toast("⚠️ 关闭开机自启失败：\(DropCraftErrorTranslator.friendly(error))")
                     return
                 }
             }
@@ -1066,7 +1066,7 @@ struct DropCraftRootView: View {
                     helpCard(
                         icon: "wifi.exclamationmark",
                         title: "连不上对方文件夹怎么办？",
-                        body: "请确认对方已点击「开启文件夹共享」，且双方在同一局域网或已登录 Tailscale。若开了梯子/代理，在代理软件放行局域网和 100.64.0.0/10 直连即可。"
+                        body: "请确认对方已点击「开启文件夹共享」，且双方在同一局域网或已开启 Tailscale 等组网工具。若开了代理软件，请在代理软件中把局域网和组网设备设为直连即可。"
                     )
                     helpCard(
                         icon: "power",
@@ -1148,7 +1148,7 @@ struct DropCraftRootView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("开机自动启动")
                                     .font(.system(size: 13, weight: .bold))
-                                Text("登录 macOS 后自动在后台准备 DropCraft（LaunchAgents）")
+                                Text("登录电脑后自动在后台启动 DropCraft")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(.white.opacity(0.58))
                             }
@@ -1219,7 +1219,7 @@ struct DropCraftRootView: View {
 
                             if store.hasTunProxy {
                                 HStack(spacing: 10) {
-                                    Text("检测到 Clash / Mihomo 虚拟网卡，如跨设备连接绕远可复制直连规则：")
+                                    Text("检测到本机开启了代理软件，如跨设备连接变慢可复制直连规则：")
                                         .font(.system(size: 11.5))
                                         .foregroundColor(.yellow.opacity(0.88))
                                     Spacer()
@@ -1385,10 +1385,19 @@ enum DropCraftEntry {
 
     static func runSelfTest() {
         // 0. Version & plain numeric port formatting
-        guard DROPCRAFT_VERSION == "1.2.1",
+        guard DROPCRAFT_VERSION == "1.2.2",
               String(DROPCRAFT_DEFAULT_PORT) == "17910",
               DropCraftStore.launchAgentPlistURL().lastPathComponent == "io.github.mofinnear.dropcraft.plist" else {
             fputs("FAIL: version, port, or launchAgent plist path mismatch\n", stderr)
+            exit(1)
+        }
+
+        // 0.1 RFC 3986 encoding, mount folder sanitization, and Chinese error translation
+        guard ConnectionStringParser.encodeRFC3986("a&b+c=d@e:#f") == "a%26b%2Bc%3Dd%40e%3A%23f",
+              MountManager.safeMountFolderName(name: "..", fallbackHost: "192.168.1.88") == "192.168.1.88",
+              MountManager.safeMountFolderName(name: ".", fallbackHost: "..") == "DropCraftShare",
+              DropCraftErrorTranslator.friendly(URLError(.cannotConnectToHost)).contains("无法连接") else {
+            fputs("FAIL: RFC3986 encoding, mount folder sanitization, or error translation mismatch\n", stderr)
             exit(1)
         }
 

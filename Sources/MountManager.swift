@@ -57,12 +57,26 @@ final class MountManager: ObservableObject {
         trackedTargets = targets
     }
 
+    nonisolated static func safeMountFolderName(name: String, fallbackHost: String) -> String {
+        let clean: (String) -> String = { raw in
+            raw.replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: "\\", with: "-")
+                .replacingOccurrences(of: ":", with: "-")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let sanitized = clean(name)
+        if !sanitized.isEmpty && sanitized != "." && sanitized != ".." {
+            return sanitized
+        }
+        let fallback = clean(fallbackHost)
+        if !fallback.isEmpty && fallback != "." && fallback != ".." {
+            return fallback
+        }
+        return "DropCraftShare"
+    }
+
     func mountPointURL(for target: SavedMountTarget) -> URL {
-        let sanitized = target.name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let folder = sanitized.isEmpty ? target.primaryHost : sanitized
+        let folder = Self.safeMountFolderName(name: target.name, fallbackHost: target.primaryHost)
         return mountsBaseDir.appendingPathComponent(folder, isDirectory: true)
     }
 
@@ -246,7 +260,8 @@ final class MountManager: ObservableObject {
             try? FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
         }
 
-        let davURL = "http://dropcraft:\(target.pin)@\(liveHost):\(target.port)/dav/"
+        let encodedPin = ConnectionStringParser.encodeRFC3986(target.pin)
+        let davURL = "http://dropcraft:\(encodedPin)@\(liveHost):\(target.port)/dav/"
         let res = runProcessSync(
             "/sbin/mount_webdav",
             args: ["-S", "-v", target.name, davURL, mountPoint.path]
@@ -260,11 +275,14 @@ final class MountManager: ObservableObject {
             )
         } else {
             let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let friendlyErr = errText.isEmpty
+                ? "错误码 \(res.code)"
+                : DropCraftErrorTranslator.friendlySystemText(errText)
             return MountAttemptResult(
                 mounted: false,
                 remounted: false,
                 activeHost: liveHost,
-                message: "挂载失败: \(errText.isEmpty ? "exit \(res.code)" : errText)"
+                message: "挂载失败：\(friendlyErr)"
             )
         }
     }
@@ -351,7 +369,7 @@ final class MountManager: ObservableObject {
             errPipe.fileHandleForReading.readabilityHandler = nil
             outBuf.markClosedIfNeeded(group: ioGroup)
             errBuf.markClosedIfNeeded(group: ioGroup)
-            return (-1, "", error.localizedDescription)
+            return (-1, "", DropCraftErrorTranslator.friendly(error))
         }
 
         var timedOut = false

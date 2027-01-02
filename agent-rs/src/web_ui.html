@@ -207,7 +207,7 @@
     <div class="brand" style="margin-bottom:8px;">
       <span class="dot"></span>
       <span>DropCraft</span>
-      <span class="verBadge" id="authVer">v1.2.1</span>
+      <span class="verBadge" id="authVer">v1.2.2</span>
     </div>
     <div style="font-size:12.5px;color:var(--muted);line-height:1.55;margin-bottom:16px;">
       请输入对方电脑显示的 6 位访问码，即可打开共享文件夹与实时留言板。
@@ -225,7 +225,7 @@
 <div id="appShell">
   <div class="topBar">
     <div style="display:flex;align-items:center;gap:10px;">
-      <div class="brand"><span class="dot"></span><span>DropCraft</span><span class="verBadge" id="topVer">v1.2.1</span></div>
+      <div class="brand"><span class="dot"></span><span>DropCraft</span><span class="verBadge" id="topVer">v1.2.2</span></div>
       <span class="pill" id="shareLabelPill">共享文件夹加载中…</span>
     </div>
     <div style="display:flex;align-items:center;gap:8px;">
@@ -379,13 +379,13 @@
       <div class="msgCard">
         <div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">📶 连不上对方文件夹怎么办？</div>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          请确认对方已开启共享，且双方在同一局域网或已登录 Tailscale。若开了梯子/代理，在代理软件放行局域网和 <code style="color:var(--accent)">100.64.0.0/10</code> 直连即可（也可运行 <code style="color:var(--accent)">--fix-clash</code> 自动写入直连规则）。
+          请确认对方已开启共享，且双方在同一局域网或已开启 Tailscale 等组网工具。若开了代理软件，请在代理软件中把局域网和组网设备设为直连即可。
         </div>
       </div>
       <div class="msgCard">
         <div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">⚡ 人不在家，电脑重启后怎么自动恢复共享？</div>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          点击 Windows 窗口右上角「×」会隐藏到系统托盘继续共享；配置开机自启（<code style="color:var(--accent)">--install-autostart</code>）后，重启会在后台静默驻留托盘并恢复共享文件夹。
+          点击 Windows 窗口右上角「×」会隐藏到右下角系统托盘继续后台共享；开启开机自启后，电脑重启时也会自动在后台静默恢复共享文件夹。
         </div>
       </div>
     </div>
@@ -447,7 +447,7 @@
     if (res.status === 401 || res.status === 429) {
       const msg = await res.text();
       showAuthScreen(msg || '请输入访问码');
-      throw new Error(msg || 'Unauthorized');
+      throw new Error(msg || '访问码无效或已过期');
     }
     return res;
   }
@@ -671,7 +671,7 @@
           reject(new Error(xhr.responseText || xhr.status));
         }
       };
-      xhr.onerror = () => { showToast('上传网络中断'); reject(new Error('network error')); };
+      xhr.onerror = () => { showToast('上传网络中断'); reject(new Error('上传网络中断')); };
       xhr.send(file);
     });
   }

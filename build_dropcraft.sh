@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRCS=("$ROOT/Sources"/*.swift)
-VERSION="${DROPCRAFT_VERSION:-1.2.1}"
+VERSION="${DROPCRAFT_VERSION:-1.2.2}"
 MODE="install"
 DIST_DIR="$ROOT/dist"
 
@@ -111,7 +111,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>NSLocalNetworkUsageDescription</key>
   <string>DropCraft uses the local network and Tailscale to mount shared folders via WebDAV and sync messages.</string>
   <key>NSHumanReadableCopyright</key>
-  <string>MIT License — DropCraft Contributors</string>
+  <string>AEL-1.0 License — DropCraft Contributors</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
 </dict>

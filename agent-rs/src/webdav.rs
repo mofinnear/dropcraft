@@ -1,4 +1,6 @@
-use crate::auth::{extract_pin_from_request, unauthorized_response, AuthVerdict};
+use crate::auth::{
+    extract_client_ip_from_extensions, extract_pin_from_request, unauthorized_response, AuthVerdict,
+};
 use crate::sandbox::{SandboxError, SandboxRoot};
 use crate::AppState;
 use axum::{
@@ -38,6 +40,7 @@ const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'}');
 
 pub async fn dav_dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
     let uri_path = req.uri().path().to_string();
     let query = req.uri().query().map(str::to_string);
     let method = req.method().clone();
@@ -46,7 +49,9 @@ pub async fn dav_dispatch(State(state): State<Arc<AppState>>, req: Request) -> R
     // Enforce PIN authentication (Basic Auth / Bearer / Header / ?pin= / Cookie)
     let expected_pin = state.pin.read().await.clone();
     let supplied = extract_pin_from_request(&headers, query.as_deref());
-    let verdict = state.auth_guard.verify(&expected_pin, supplied.as_deref());
+    let verdict = state
+        .auth_guard
+        .verify(client_ip, &expected_pin, supplied.as_deref());
     if verdict != AuthVerdict::Authorized {
         let (status, hdrs, msg) = unauthorized_response(&verdict, true);
         return (status, hdrs, msg).into_response();

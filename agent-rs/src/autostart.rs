@@ -41,6 +41,8 @@ pub struct AutostartApplyResult {
 pub struct WindowsTaskPlan {
     pub task_name: String,
     pub task_run: String,
+    pub primary_xml: String,
+    pub fallback_xml: String,
     pub primary_args: Vec<String>,
     pub fallback_args: Vec<String>,
 }
@@ -166,8 +168,70 @@ WantedBy=default.target
 }
 
 fn win_quote(s: &str) -> String {
+    if !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains('"') {
+        return s.to_string();
+    }
     let escaped = s.replace('"', "\\\"");
     format!("\"{escaped}\"")
+}
+
+pub fn build_windows_task_xml(
+    exe: &Path,
+    share_dir: &Path,
+    port: u16,
+    pin: Option<&str>,
+    on_start_system: bool,
+) -> String {
+    let trigger = if on_start_system {
+        "    <BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>"
+    } else {
+        "    <LogonTrigger>\n      <Enabled>true</Enabled>\n    </LogonTrigger>"
+    };
+    let principal = if on_start_system {
+        "    <Principal id=\"Author\">\n      <UserId>S-1-5-18</UserId>\n      <RunLevel>HighestAvailable</RunLevel>\n    </Principal>"
+    } else {
+        "    <Principal id=\"Author\">\n      <RunLevel>LeastPrivilege</RunLevel>\n    </Principal>"
+    };
+    let args_str = build_agent_args(share_dir, port, pin)
+        .into_iter()
+        .map(|a| win_quote(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cmd_escaped = xml_escape(&exe.to_string_lossy());
+    let args_escaped = xml_escape(&args_str);
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+{trigger}
+  </Triggers>
+  <Principals>
+{principal}
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{cmd_escaped}</Command>
+      <Arguments>{args_escaped}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
 }
 
 pub fn build_windows_task_plan(
@@ -176,48 +240,37 @@ pub fn build_windows_task_plan(
     port: u16,
     pin: Option<&str>,
 ) -> WindowsTaskPlan {
-    let mut cmd_parts = vec![
-        win_quote(&exe.to_string_lossy()),
-        "--dir".to_string(),
-        win_quote(&share_dir.to_string_lossy()),
-        "--port".to_string(),
-        port.to_string(),
-        "--no-open".to_string(),
-    ];
-    if let Some(p) = pin.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd_parts.push("--pin".to_string());
-        cmd_parts.push(win_quote(p));
+    let mut cmd_parts = vec![win_quote(&exe.to_string_lossy())];
+    for arg in build_agent_args(share_dir, port, pin) {
+        cmd_parts.push(win_quote(&arg));
     }
     let task_run = cmd_parts.join(" ");
+    let primary_xml = build_windows_task_xml(exe, share_dir, port, pin, true);
+    let fallback_xml = build_windows_task_xml(exe, share_dir, port, pin, false);
+    let xml_placeholder = "<DropCraftTask.xml>".to_string();
 
     let primary_args = vec![
         "/Create".into(),
         "/TN".into(),
         WINDOWS_TASK_NAME.into(),
-        "/TR".into(),
-        task_run.clone(),
-        "/SC".into(),
-        "ONSTART".into(),
-        "/RU".into(),
-        "SYSTEM".into(),
-        "/RL".into(),
-        "HIGHEST".into(),
+        "/XML".into(),
+        xml_placeholder.clone(),
         "/F".into(),
     ];
     let fallback_args = vec![
         "/Create".into(),
         "/TN".into(),
         WINDOWS_TASK_NAME.into(),
-        "/TR".into(),
-        task_run.clone(),
-        "/SC".into(),
-        "ONLOGON".into(),
+        "/XML".into(),
+        xml_placeholder,
         "/F".into(),
     ];
 
     WindowsTaskPlan {
         task_name: WINDOWS_TASK_NAME.to_string(),
         task_run,
+        primary_xml,
+        fallback_xml,
         primary_args,
         fallback_args,
     }
@@ -375,40 +428,54 @@ pub fn install_autostart(
                 status: "dry_run".into(),
                 dry_run: true,
                 os: "windows".into(),
-                method: "schtasks".into(),
+                method: "schtasks_xml".into(),
                 target_path: plan.task_name,
                 command_preview: cmd_preview,
-                config_preview: Some(plan.task_run),
+                config_preview: Some(plan.primary_xml),
                 system_daemon_hint: system_daemon_hint(),
-                message: "[Dry-Run] 将注册 Windows 计划任务 DropCraftAgent（优先 ONSTART + SYSTEM，无权限时回退 ONLOGON）".into(),
+                message: "[Dry-Run] 将通过 /XML 注册 Windows 计划任务 DropCraftAgent（优先开机自启 ONSTART+SYSTEM，无权限时回退当前用户 ONLOGON）".into(),
             });
         }
+
+        let tmp_xml = std::env::temp_dir().join(format!("dropcraft_task_{}.xml", std::process::id()));
+        let tmp_str = tmp_xml.to_string_lossy().into_owned();
+        fs::write(&tmp_xml, plan.primary_xml.as_bytes())
+            .map_err(|e| format!("写入临时任务 XML 失败: {e}"))?;
 
         let primary_out = Command::new("schtasks")
-            .args(&plan.primary_args)
-            .output()
-            .map_err(|e| format!("执行 schtasks 失败: {e}"))?;
+            .args(["/Create", "/TN", &plan.task_name, "/XML", &tmp_str, "/F"])
+            .output();
 
-        if primary_out.status.success() {
-            return Ok(AutostartApplyResult {
-                ok: true,
-                status: "applied".into(),
-                dry_run: false,
-                os: "windows".into(),
-                method: "schtasks_onstart_system".into(),
-                target_path: plan.task_name,
-                command_preview: cmd_preview,
-                config_preview: Some(plan.task_run),
-                system_daemon_hint: system_daemon_hint(),
-                message: "已注册 Windows 开机自启任务 DropCraftAgent（ONSTART + SYSTEM，开机未登录即可访问共享盘）".into(),
-            });
+        if let Ok(ref out) = primary_out {
+            if out.status.success() {
+                let _ = fs::remove_file(&tmp_xml);
+                return Ok(AutostartApplyResult {
+                    ok: true,
+                    status: "applied".into(),
+                    dry_run: false,
+                    os: "windows".into(),
+                    method: "schtasks_onstart_system".into(),
+                    target_path: plan.task_name,
+                    command_preview: cmd_preview,
+                    config_preview: Some(plan.primary_xml),
+                    system_daemon_hint: system_daemon_hint(),
+                    message: "已注册 Windows 开机自启任务 DropCraftAgent（XML 方式：ONSTART + SYSTEM，开机未登录即可访问共享盘）".into(),
+                });
+            }
         }
 
-        let fallback_out = Command::new("schtasks")
-            .args(&plan.fallback_args)
-            .output()
-            .map_err(|e| format!("执行 schtasks ONLOGON 回退失败: {e}"))?;
+        fs::write(&tmp_xml, plan.fallback_xml.as_bytes())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_xml);
+                format!("写入回退任务 XML 失败: {e}")
+            })?;
 
+        let fallback_out = Command::new("schtasks")
+            .args(["/Create", "/TN", &plan.task_name, "/XML", &tmp_str, "/F"])
+            .output();
+        let _ = fs::remove_file(&tmp_xml);
+
+        let fallback_out = fallback_out.map_err(|e| format!("执行 schtasks ONLOGON 回退失败: {e}"))?;
         if fallback_out.status.success() {
             let fallback_preview = format!("schtasks {}", plan.fallback_args.join(" "));
             return Ok(AutostartApplyResult {
@@ -419,13 +486,16 @@ pub fn install_autostart(
                 method: "schtasks_onlogon".into(),
                 target_path: plan.task_name,
                 command_preview: fallback_preview,
-                config_preview: Some(plan.task_run),
+                config_preview: Some(plan.fallback_xml),
                 system_daemon_hint: system_daemon_hint(),
-                message: "当前非管理员权限，已回退注册为当前用户登录后自动启动（ONLOGON）".into(),
+                message: "当前非管理员权限，已回退注册为当前用户登录后自动启动（XML 方式：ONLOGON）".into(),
             });
         }
 
-        let err1 = String::from_utf8_lossy(&primary_out.stderr);
+        let err1 = primary_out
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+            .unwrap_or_else(|e| e.to_string());
         let err2 = String::from_utf8_lossy(&fallback_out.stderr);
         return Err(format!("注册 Windows 计划任务失败: ONSTART({err1}) / ONLOGON({err2})"));
     }
@@ -743,16 +813,22 @@ mod tests {
         let share_dir = tmp.path().join("My Share & Files");
         fs::create_dir_all(&share_dir).unwrap();
 
-        // 1. Windows schtasks plan (ONSTART + RU SYSTEM primary, ONLOGON fallback)
+        // 1. Windows schtasks XML plan (ONSTART + SYSTEM primary, ONLOGON fallback, handles spaces safely)
         let win_exe = Path::new(r"C:\Program Files\DropCraft\dropcraft-agent.exe");
         let win_plan = build_windows_task_plan(win_exe, &share_dir, 17910, Some("482910"));
         assert_eq!(win_plan.task_name, "DropCraftAgent");
-        assert!(win_plan.primary_args.contains(&"ONSTART".to_string()));
-        assert!(win_plan.primary_args.contains(&"SYSTEM".to_string()));
-        assert!(win_plan.fallback_args.contains(&"ONLOGON".to_string()));
+        assert!(win_plan.primary_args.contains(&"/XML".to_string()));
+        assert!(win_plan.fallback_args.contains(&"/XML".to_string()));
+        assert!(win_plan.primary_xml.contains("<BootTrigger>"));
+        assert!(win_plan.primary_xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(win_plan.primary_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(win_plan.primary_xml.contains("<Command>C:\\Program Files\\DropCraft\\dropcraft-agent.exe</Command>"));
+        assert!(win_plan.primary_xml.contains("My Share &amp; Files"));
+        assert!(win_plan.primary_xml.contains("--pin 482910"));
+        assert!(win_plan.fallback_xml.contains("<LogonTrigger>"));
+        assert!(win_plan.fallback_xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(win_plan.task_run.contains("--no-open"));
         assert!(win_plan.task_run.contains("--port 17910"));
-        assert!(win_plan.task_run.contains("--pin \"482910\""));
 
         // 2. macOS LaunchAgent plist generation & isolated TempDir install/uninstall (NEVER touches real ~/Library/LaunchAgents)
         let mac_home = tmp.path().join("mac_home");

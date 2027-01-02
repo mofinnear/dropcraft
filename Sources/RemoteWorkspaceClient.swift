@@ -66,7 +66,7 @@ final class RemoteWorkspaceClient: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 if let err {
-                    self.statusMessage = "连接出错: \(err.localizedDescription)"
+                    self.statusMessage = "连接出错：\(DropCraftErrorTranslator.friendly(err))"
                     return
                 }
                 guard let http = resp as? HTTPURLResponse else { return }
@@ -93,8 +93,7 @@ final class RemoteWorkspaceClient: ObservableObject {
     func refreshFiles(dir: String? = nil) {
         let targetDir = dir ?? currentDir
         guard isConnected,
-              let encoded = targetDir.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "http://\(activeHost):\(activePort)/api/files?path=\(encoded)") else { return }
+              let url = URL(string: "http://\(activeHost):\(activePort)/api/files?path=\(ConnectionStringParser.encodeRFC3986(targetDir))") else { return }
         var req = URLRequest(url: url)
         req.setValue(activePin, forHTTPHeaderField: "X-DropCraft-Pin")
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
@@ -171,8 +170,8 @@ final class RemoteWorkspaceClient: ObservableObject {
     func uploadFile(localURL: URL) {
         guard isConnected else { return }
         let rel = currentDir.isEmpty ? localURL.lastPathComponent : "\(currentDir)/\(localURL.lastPathComponent)"
-        guard let encoded = rel.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "http://\(activeHost):\(activePort)/api/upload?path=\(encoded)") else { return }
+        let encoded = ConnectionStringParser.encodeRFC3986(rel)
+        guard let url = URL(string: "http://\(activeHost):\(activePort)/api/upload?path=\(encoded)") else { return }
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
         req.setValue(activePin, forHTTPHeaderField: "X-DropCraft-Pin")
@@ -180,7 +179,7 @@ final class RemoteWorkspaceClient: ObservableObject {
         URLSession.shared.uploadTask(with: req, fromFile: localURL) { [weak self] _, resp, err in
             Task { @MainActor in
                 if let err {
-                    self?.uploadStatus = "上传失败: \(err.localizedDescription)"
+                    self?.uploadStatus = "上传失败：\(DropCraftErrorTranslator.friendly(err))"
                 } else if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
                     self?.uploadStatus = "✅ 已上传 \(localURL.lastPathComponent)"
                     self?.refreshFiles()
@@ -193,8 +192,7 @@ final class RemoteWorkspaceClient: ObservableObject {
 
     func downloadFile(remotePath: String, to destinationURL: URL, completion: @escaping (Bool, String) -> Void) {
         guard isConnected,
-              let encoded = remotePath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "http://\(activeHost):\(activePort)/api/download?path=\(encoded)") else {
+              let url = URL(string: "http://\(activeHost):\(activePort)/api/download?path=\(ConnectionStringParser.encodeRFC3986(remotePath))") else {
             completion(false, "未连接")
             return
         }
@@ -202,7 +200,7 @@ final class RemoteWorkspaceClient: ObservableObject {
         req.setValue(activePin, forHTTPHeaderField: "X-DropCraft-Pin")
         URLSession.shared.downloadTask(with: req) { tmpURL, resp, err in
             if let err {
-                DispatchQueue.main.async { completion(false, err.localizedDescription) }
+                DispatchQueue.main.async { completion(false, DropCraftErrorTranslator.friendly(err)) }
                 return
             }
             guard let tmpURL, let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
@@ -216,7 +214,7 @@ final class RemoteWorkspaceClient: ObservableObject {
                 try FileManager.default.moveItem(at: tmpURL, to: destinationURL)
                 DispatchQueue.main.async { completion(true, destinationURL.path) }
             } catch {
-                DispatchQueue.main.async { completion(false, error.localizedDescription) }
+                DispatchQueue.main.async { completion(false, DropCraftErrorTranslator.friendly(error)) }
             }
         }.resume()
     }
@@ -224,8 +222,7 @@ final class RemoteWorkspaceClient: ObservableObject {
     private func openWebSocket() {
         wsTask?.cancel(with: .goingAway, reason: nil)
         guard isConnected,
-              let encodedPin = activePin.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "ws://\(activeHost):\(activePort)/ws?pin=\(encodedPin)") else { return }
+              let url = URL(string: "ws://\(activeHost):\(activePort)/ws?pin=\(ConnectionStringParser.encodeRFC3986(activePin))") else { return }
         let task = URLSession.shared.webSocketTask(with: url)
         wsTask = task
         task.resume()

@@ -10,7 +10,10 @@ mod webdav;
 #[cfg(target_os = "windows")]
 mod win_gui;
 
-use auth::{extract_pin_from_request, unauthorized_response, AuthGuard, AuthVerdict};
+use auth::{
+    extract_client_ip_from_extensions, extract_pin_from_request, unauthorized_response, AuthGuard,
+    AuthVerdict,
+};
 use axum::{
     body::Body,
     extract::{
@@ -488,10 +491,17 @@ pub(crate) fn default_share_dir() -> PathBuf {
 
 // MARK: - Auth Helper for API Handlers
 
-async fn require_auth(state: &AppState, headers: &HeaderMap, query: Option<&str>) -> Result<(), Response> {
+async fn require_auth(
+    state: &AppState,
+    client_ip: IpAddr,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<(), Response> {
     let expected = state.pin.read().await.clone();
     let supplied = extract_pin_from_request(headers, query);
-    let verdict = state.auth_guard.verify(&expected, supplied.as_deref());
+    let verdict = state
+        .auth_guard
+        .verify(client_ip, &expected, supplied.as_deref());
     if verdict == AuthVerdict::Authorized {
         Ok(())
     } else {
@@ -507,7 +517,22 @@ fn is_loopback_connect_info(ci: Option<&ConnectInfo<SocketAddr>>) -> bool {
     }
 }
 
-fn is_valid_local_origin(headers: &HeaderMap, port: u16) -> bool {
+fn is_loopback_origin_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Some(v6_inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return v6_inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    }
+    host.parse::<Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+fn is_valid_local_origin(headers: &HeaderMap, expected_port: u16) -> bool {
     if let Some(sec_fetch_site) = headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
@@ -522,22 +547,43 @@ fn is_valid_local_origin(headers: &HeaderMap, port: u16) -> bool {
     let Ok(origin_str) = origin_hdr.to_str() else {
         return false;
     };
-    let normalized = origin_str.trim().trim_end_matches('/').to_ascii_lowercase();
-    let expected = [
-        format!("http://127.0.0.1:{port}"),
-        format!("http://localhost:{port}"),
-        format!("http://[::1]:{port}"),
-    ];
-    if expected.iter().any(|allowed| normalized == *allowed) {
-        return true;
+    let trimmed = origin_str.trim().trim_end_matches('/');
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        return false;
     }
-    if port == 80 {
-        return matches!(
-            normalized.as_str(),
-            "http://127.0.0.1" | "http://localhost" | "http://[::1]"
-        );
-    }
-    false
+    let (host, origin_port) = if rest.starts_with('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let host_part = &rest[..=end_bracket];
+        let after = &rest[end_bracket + 1..];
+        let port = if after.is_empty() {
+            80u16
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            let Ok(p) = p_str.parse::<u16>() else {
+                return false;
+            };
+            p
+        } else {
+            return false;
+        };
+        (host_part, port)
+    } else if let Some((host_part, p_str)) = rest.split_once(':') {
+        let Ok(p) = p_str.parse::<u16>() else {
+            return false;
+        };
+        (host_part, p)
+    } else {
+        (rest, 80u16)
+    };
+
+    origin_port == expected_port && is_loopback_origin_host(host)
 }
 
 fn require_local_request(
@@ -682,12 +728,21 @@ struct AuthReq {
     pin: String,
 }
 
-async fn auth_handler(State(state): State<Arc<AppState>>, Json(req): Json<AuthReq>) -> Response {
+async fn auth_handler(
+    State(state): State<Arc<AppState>>,
+    ci: Option<ConnectInfo<SocketAddr>>,
+    Json(req): Json<AuthReq>,
+) -> Response {
+    let client_ip = ci
+        .map(|ConnectInfo(addr)| addr.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let expected = state.pin.read().await.clone();
-    let verdict = state.auth_guard.verify(&expected, Some(&req.pin));
+    let verdict = state
+        .auth_guard
+        .verify(client_ip, &expected, Some(&req.pin));
     if verdict == AuthVerdict::Authorized {
         let mut hdrs = HeaderMap::new();
-        let cookie = format!("dropcraft_pin={}; Path=/; SameSite=Lax", req.pin.trim());
+        let cookie = format!("dropcraft_pin={}; Path=/; SameSite=Strict", req.pin.trim());
         if let Ok(val) = cookie.parse() {
             hdrs.insert(header::SET_COOKIE, val);
         }
@@ -699,7 +754,8 @@ async fn auth_handler(State(state): State<Arc<AppState>>, Json(req): Json<AuthRe
 }
 
 async fn info_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     Json(build_share_info(&state).await).into_response()
@@ -732,7 +788,8 @@ async fn files_list_handler(
     Query(q): Query<PathQuery>,
     req: Request,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     let rel = q.path.unwrap_or_default();
@@ -796,7 +853,8 @@ async fn upload_handler(
     Query(q): Query<PathQuery>,
     req: Request,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     let rel = q.path.unwrap_or_default();
@@ -819,42 +877,57 @@ async fn upload_handler(
     }
 }
 
+fn sanitize_content_disposition_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '"' || c == '\\' { '_' } else { c })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "download.bin".to_string()
+    } else {
+        cleaned
+    }
+}
+
 async fn download_handler(
     State(state): State<Arc<AppState>>,
     Query(q): Query<PathQuery>,
     req: Request,
-) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
-        return resp;
+) -> Result<Response, StatusCode> {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
+        return Ok(resp);
     }
     let rel = q.path.unwrap_or_default();
     let target = match state.sandbox.resolve_existing(&rel) {
         Ok(p) => p,
-        Err(e) => return sandbox_resp(e),
+        Err(e) => return Ok(sandbox_resp(e)),
     };
     let meta = match tokio::fs::metadata(&target).await {
         Ok(m) => m,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return Ok(StatusCode::NOT_FOUND.into_response()),
     };
     if meta.is_dir() {
-        return (StatusCode::BAD_REQUEST, "不支持直接下载文件夹").into_response();
+        return Ok((StatusCode::BAD_REQUEST, "不支持直接下载文件夹").into_response());
     }
     let total_len = meta.len();
     let mime = webdav::guess_mime_type(&target);
-    let fname = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download.bin")
-        .replace('"', "_");
+    let fname = sanitize_content_disposition_filename(
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download.bin"),
+    );
 
     if let Some(range_val) = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()) {
         if let Some((start, end)) = parse_simple_range(range_val, total_len) {
             let len = end - start + 1;
             let Ok(mut file) = tokio::fs::File::open(&target).await else {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
             };
             if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
             let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
             return Response::builder()
@@ -863,12 +936,12 @@ async fn download_handler(
                 .header(header::CONTENT_LENGTH, len.to_string())
                 .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
                 .body(Body::from_stream(stream))
-                .unwrap();
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
 
     let Ok(file) = tokio::fs::File::open(&target).await else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
     let stream = ReaderStream::with_capacity(file, 64 * 1024);
     Response::builder()
@@ -880,7 +953,7 @@ async fn download_handler(
             format!("attachment; filename=\"{fname}\""),
         )
         .body(Body::from_stream(stream))
-        .unwrap()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 fn parse_simple_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
@@ -913,7 +986,8 @@ struct RenameBody {
 }
 
 async fn mkdir_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
@@ -937,7 +1011,8 @@ async fn mkdir_handler(State(state): State<Arc<AppState>>, req: Request) -> Resp
 }
 
 async fn rename_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
@@ -971,7 +1046,8 @@ async fn rename_handler(State(state): State<Arc<AppState>>, req: Request) -> Res
 }
 
 async fn delete_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024).await else {
@@ -1006,7 +1082,8 @@ async fn delete_handler(State(state): State<Arc<AppState>>, req: Request) -> Res
 // MARK: - Messages API + WebSocket
 
 async fn list_messages_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     let list: Vec<DropMessage> = state.messages.list().await;
@@ -1021,7 +1098,8 @@ struct PostMessageBody {
 }
 
 async fn post_message_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 512 * 1024).await else {
@@ -1043,7 +1121,8 @@ async fn delete_message_handler(
     AxumPath(id): AxumPath<String>,
     req: Request,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     match state.messages.delete_one(&id).await {
@@ -1054,7 +1133,8 @@ async fn delete_message_handler(
 }
 
 async fn clear_messages_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if let Err(resp) = require_auth(&state, req.headers(), req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     match state.messages.clear().await {
@@ -1066,13 +1146,25 @@ async fn clear_messages_handler(State(state): State<Arc<AppState>>, req: Request
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     req: Request,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers, req.uri().query()).await {
+    let client_ip = extract_client_ip_from_extensions(req.extensions());
+    if let Err(resp) = require_auth(&state, client_ip, req.headers(), req.uri().query()).await {
         return resp;
     }
     ws.on_upgrade(move |socket| handle_ws_client(socket, state))
+}
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn send_ws_text_with_timeout(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    text: String,
+) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(Message::Text(text))).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
@@ -1083,15 +1175,16 @@ async fn handle_ws_client(socket: WebSocket, state: Arc<AppState>) {
         loop {
             match rx.recv().await {
                 Ok(txt) => {
-                    if sink.send(Message::Text(txt)).await.is_err() {
+                    if !send_ws_text_with_timeout(&mut sink, txt).await {
                         break;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    if sink
-                        .send(Message::Text("{\"type\":\"sync_required\"}".to_string()))
-                        .await
-                        .is_err()
+                    if !send_ws_text_with_timeout(
+                        &mut sink,
+                        "{\"type\":\"sync_required\"}".to_string(),
+                    )
+                    .await
                     {
                         break;
                     }
@@ -1564,59 +1657,79 @@ mod tests {
     async fn test_pin_auth_and_bruteforce_lockout() {
         let (_dir, state) = make_test_state("482910");
         let app = build_router(state);
+        let attacker_ip = ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 50001)));
+        let legit_ip = ConnectInfo(SocketAddr::from(([192, 168, 1, 60], 50002)));
 
         // 1. Missing credentials -> 401 with WWW-Authenticate on /dav/ (does NOT count toward lockout)
-        let r0 = app
-            .clone()
-            .oneshot(Request::builder().method("PROPFIND").uri("/dav/").body(Body::empty()).unwrap())
-            .await
+        let mut r0_req = Request::builder()
+            .method("PROPFIND")
+            .uri("/dav/")
+            .body(Body::empty())
             .unwrap();
+        r0_req.extensions_mut().insert(attacker_ip);
+        let r0 = app.clone().oneshot(r0_req).await.unwrap();
         assert_eq!(r0.status(), StatusCode::UNAUTHORIZED);
         assert!(r0.headers().contains_key(header::WWW_AUTHENTICATE));
 
-        // 2. Five wrong PIN attempts trigger 429 lockout
+        // 2. Five wrong PIN attempts from attacker IP trigger 429 lockout for that IP
         for i in 0..4 {
-            let r = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("GET")
-                        .uri("/api/files")
-                        .header("X-DropCraft-Pin", format!("00000{i}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
+            let mut req = Request::builder()
+                .method("GET")
+                .uri("/api/files")
+                .header("X-DropCraft-Pin", format!("00000{i}"))
+                .body(Body::empty())
                 .unwrap();
+            req.extensions_mut().insert(attacker_ip);
+            let r = app.clone().oneshot(req).await.unwrap();
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         }
-        let r5 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/files")
-                    .header("X-DropCraft-Pin", "999999")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        let mut r5_req = Request::builder()
+            .method("GET")
+            .uri("/api/files")
+            .header("X-DropCraft-Pin", "999999")
+            .body(Body::empty())
             .unwrap();
+        r5_req.extensions_mut().insert(attacker_ip);
+        let r5 = app.clone().oneshot(r5_req).await.unwrap();
         assert_eq!(r5.status(), StatusCode::TOO_MANY_REQUESTS);
 
-        // Even correct PIN is locked during lockout window
-        let r_locked = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/files?pin=482910")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        // Even correct PIN from attacker IP is locked during lockout window
+        let mut r_locked_req = Request::builder()
+            .method("GET")
+            .uri("/api/files?pin=482910")
+            .body(Body::empty())
             .unwrap();
+        r_locked_req.extensions_mut().insert(attacker_ip);
+        let r_locked = app.clone().oneshot(r_locked_req).await.unwrap();
         assert_eq!(r_locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 3. Different legitimate IP must NOT be locked out by attacker IP
+        let mut r_legit_req = Request::builder()
+            .method("GET")
+            .uri("/api/files?pin=482910")
+            .body(Body::empty())
+            .unwrap();
+        r_legit_req.extensions_mut().insert(legit_ip);
+        let r_legit = app.clone().oneshot(r_legit_req).await.unwrap();
+        assert_eq!(r_legit.status(), StatusCode::OK);
+
+        // 4. POST /api/auth sets SameSite=Strict cookie
+        let mut auth_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"pin":"482910"}"#))
+            .unwrap();
+        auth_req.extensions_mut().insert(legit_ip);
+        let auth_res = app.oneshot(auth_req).await.unwrap();
+        assert_eq!(auth_res.status(), StatusCode::OK);
+        let set_cookie = auth_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains("SameSite=Strict"));
     }
 
     #[tokio::test]
@@ -2100,17 +2213,28 @@ mod tests {
             (Method::POST, "/api/local-pin/refresh"),
             (Method::POST, "/api/local-focus"),
         ] {
-            let mut bad_req = Request::builder()
-                .method(method.clone())
-                .uri(uri)
-                .header(header::ORIGIN, "https://evil.example")
-                .body(Body::empty())
-                .unwrap();
-            bad_req
-                .extensions_mut()
-                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
-            let bad_res = app.clone().oneshot(bad_req).await.unwrap();
-            assert_eq!(bad_res.status(), StatusCode::FORBIDDEN, "cross-origin should fail on {uri}");
+            for bad_origin in [
+                "https://evil.example",
+                "http://127.0.0.1:8080",
+                "http://localhost:3000",
+                "http://127.0.0.1",
+            ] {
+                let mut bad_req = Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .header(header::ORIGIN, bad_origin)
+                    .body(Body::empty())
+                    .unwrap();
+                bad_req
+                    .extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321))));
+                let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+                assert_eq!(
+                    bad_res.status(),
+                    StatusCode::FORBIDDEN,
+                    "origin {bad_origin} should fail on {uri}"
+                );
+            }
 
             let mut good_req = Request::builder()
                 .method(method)
@@ -2124,5 +2248,45 @@ mod tests {
             let good_res = app.clone().oneshot(good_req).await.unwrap();
             assert_eq!(good_res.status(), StatusCode::OK, "same-origin should pass on {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_download_sanitizes_control_chars_without_panic() {
+        assert_eq!(
+            sanitize_content_disposition_filename("evil\r\n\0\"\\name.txt"),
+            "evil__name.txt"
+        );
+        assert_eq!(
+            sanitize_content_disposition_filename("\r\n\x07"),
+            "download.bin"
+        );
+
+        let (dir, state) = make_test_state("123456");
+        let app = build_router(state);
+
+        // Filename containing quote inside sandbox (sandbox already blocks '\\' and control chars)
+        let tricky_name = "report\"2027.txt";
+        std::fs::write(dir.path().join(tricky_name), b"hello-safe").unwrap();
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/download?path=report%222027.txt&pin=123456")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cd = res
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(cd, "attachment; filename=\"report_2027.txt\"");
+        assert_eq!(read_body_string(res).await, "hello-safe");
     }
 }

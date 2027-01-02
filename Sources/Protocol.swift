@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-let DROPCRAFT_VERSION = "1.2.1"
+let DROPCRAFT_VERSION = "1.2.2"
 let DROPCRAFT_DEFAULT_PORT: UInt16 = 17910
 
 // MARK: - API & Workspace Models
@@ -111,20 +111,27 @@ struct ParsedDropCraftTarget: Equatable {
 }
 
 enum ConnectionStringParser {
+    static let rfc3986Unreserved = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
+    static func encodeRFC3986(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: rfc3986Unreserved) ?? value
+    }
+
     static func buildSmartToken(lanIP: String?, tailscaleIP: String?, port: UInt16, pin: String) -> String? {
         let candidates = [lanIP, tailscaleIP]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard let primary = candidates.first else { return nil }
+        let encodedPin = encodeRFC3986(pin)
         let alts = Array(candidates.dropFirst())
         if alts.isEmpty {
-            return "http://\(primary):\(port)/?pin=\(pin)"
+            return "http://\(primary):\(port)/?pin=\(encodedPin)"
         }
-        return "http://\(primary):\(port)/?pin=\(pin)&alt=\(alts.joined(separator: ","))"
+        return "http://\(primary):\(port)/?pin=\(encodedPin)&alt=\(alts.joined(separator: ","))"
     }
 
     static func buildWebDAVUrl(host: String, port: UInt16, pin: String) -> String {
-        "http://dropcraft:\(pin)@\(host):\(port)/dav/"
+        "http://dropcraft:\(encodeRFC3986(pin))@\(host):\(port)/dav/"
     }
 
     static func parse(_ raw: String) -> ParsedDropCraftTarget? {
@@ -240,5 +247,103 @@ struct LocalNetworkAddresses {
             }
         }
         return classify(entries: entries)
+    }
+}
+
+// MARK: - Human-Friendly Chinese Error Translation
+
+enum DropCraftErrorTranslator {
+    static func friendly(_ error: Error) -> String {
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .timedOut:
+                return "连接超时，请检查双方网络是否畅通"
+            case .cannotFindHost:
+                return "找不到对方电脑，请检查地址是否正确"
+            case .cannotConnectToHost:
+                return "无法连接对方电脑，请确认对方已开启共享"
+            case .networkConnectionLost:
+                return "网络连接中断，请稍后重试"
+            case .notConnectedToInternet:
+                return "当前网络未连接"
+            case .cancelled:
+                return "操作已取消"
+            default:
+                break
+            }
+        }
+
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain {
+            switch nsErr.code {
+            case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
+                return "没有文件夹读写权限，请检查系统权限设置"
+            case NSFileNoSuchFileError, NSFileReadNoSuchFileError:
+                return "找不到指定的文件或文件夹"
+            case NSFileWriteFileExistsError:
+                return "目标位置已存在同名文件"
+            case NSFileWriteOutOfSpaceError:
+                return "磁盘空间不足"
+            default:
+                break
+            }
+        }
+
+        if nsErr.domain == NSPOSIXErrorDomain {
+            switch nsErr.code {
+            case Int(EPERM), Int(EACCES):
+                return "没有操作权限"
+            case Int(ENOENT):
+                return "找不到目标文件或程序"
+            case Int(ECONNREFUSED):
+                return "对方未开启共享或端口未开放"
+            case Int(ETIMEDOUT):
+                return "连接超时"
+            case Int(ENOSPC):
+                return "磁盘空间不足"
+            default:
+                break
+            }
+        }
+
+        return friendlySystemText(error.localizedDescription)
+    }
+
+    static func friendlySystemText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "发生未知错误，请稍后重试" }
+        let lower = trimmed.lowercased()
+        if lower.contains("authentication failed") || lower.contains("unauthorized") {
+            return "访问码错误或已失效"
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return "连接超时，请检查网络或稍后重试"
+        }
+        if lower.contains("could not connect") || lower.contains("connection refused") || lower.contains("rejected") {
+            return "无法连接到对方电脑，请确认对方已开启共享"
+        }
+        if lower.contains("offline") || lower.contains("network connection was lost") {
+            return "网络已断开或连接中断"
+        }
+        if lower.contains("permission denied") || lower.contains("operation not permitted") {
+            return "没有操作权限，请检查系统文件夹权限"
+        }
+        if lower.contains("no such file") || lower.contains("not found") {
+            return "找不到目标文件或目录"
+        }
+        if lower.contains("already exists") || lower.contains("file exists") {
+            return "目标位置已存在同名文件"
+        }
+        if lower.contains("no space left") {
+            return "磁盘空间不足"
+        }
+        if lower.contains("resource busy") || lower.contains("device busy") {
+            return "文件或挂载目录正被占用，请关闭后重试"
+        }
+        // If already contains CJK characters, keep concise
+        if trimmed.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) {
+            return trimmed
+        }
+        return "操作未成功，请确认网络和权限设置后重试"
     }
 }

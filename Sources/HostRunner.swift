@@ -86,8 +86,9 @@ final class HostRunner: ObservableObject {
             self.appendLog("🚀 启动 dropcraft-agent: --dir \(shareDir) --port \(port)")
             startLocalInfoPolling(port: port)
         } catch {
-            self.statusMessage = "启动失败：\(error.localizedDescription)"
-            self.appendLog("❌ 启动失败: \(error.localizedDescription)")
+            let friendly = DropCraftErrorTranslator.friendly(error)
+            self.statusMessage = "启动失败：\(friendly)"
+            self.appendLog("❌ 启动失败: \(friendly)")
         }
     }
 
